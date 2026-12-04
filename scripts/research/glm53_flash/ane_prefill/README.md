@@ -23,7 +23,7 @@ The activations are seeded, clipped and rounded synthetic inputs whose values ar
 
 On both Macs, the CPU + Neural Engine candidate passed against the dense FP32 reference at all four lengths. Against the packed path there were 0, 1, 1, and 3 elements outside tolerance at lengths 1, 32, 128, and 256. At 128 positions the comparison covered 262,144 values. The combined numerical screen returned failure at 32, 128, and 256. This retains the effects of different representations and accumulation. It leaves token identity, route identity, and the source of each discrepancy open.
 
-[Raw JSON for eight runs](evidence/) includes timings for each call, p50 and p95, CPU-only and dense MLX controls, compiler placement per operation, error counts, runtime versions, source tensor hashes and input hashes.
+[Projection and full-block JSON reports](evidence/) includes timings for each call, p50 and p95, CPU-only and dense MLX controls, compiler placement per operation, error counts, runtime versions, source tensor hashes and input hashes.
 
 ### Reproduction
 
@@ -54,7 +54,7 @@ The full-block experiment presents both input projections, the clamped activatio
 | 128 | 3.184 ms | 2.101 ms | 4.838 ms | 3.216 ms | 1,561 / 524,288 |
 | 256 | 15.871 ms | 3.850 ms | 6.509 ms | 4.370 ms | 3,020 / 1,048,576 |
 
-Values are warm medians over 30 alternating pairs. The last column compares Core ML outputs against native packed GPU outputs for the first prediction. Every timed pair also failed the same tolerance. At 128 positions each input position had at least one discrepancy. The largest absolute difference was 0.019043. A separate dense FP32 calculation found 462 Core ML values and two packed GPU values outside the same tolerance at that length. The component experiments establish differences and leave their allocation among weight expansion, activation rounding and backend arithmetic unresolved.
+Values are warm medians over 30 alternating pairs. The last column compares Core ML outputs against native packed GPU outputs for the first prediction. Every timed pair also failed the same tolerance. At 128 positions, each input position had at least one discrepancy and the maximum absolute difference was 0.019043. The largest difference across the three lengths was 0.021973 at 32 positions. A separate dense FP32 calculation found 462 Core ML values and two packed GPU values outside the same tolerance at that length. The synthetic inputs rarely exercised the clamp. The dense diagnostic counted one clipped value at 32 positions, one at 128 and zero at 256. The component experiments leave the effect of weight expansion, activation rounding and backend arithmetic on each discrepancy unresolved.
 
 Core ML preferred the Neural Engine for all seven planned operations on both hosts. A separate Instruments attempt on the projection returned no attributable execution intervals from the selected tables. The results identify requested units and compiler preference; hardware execution remains unverified. The Studio's 256-position Core ML p95 was 65.2 ms. These single-session comparisons describe the tested host-visible path. Token identity, time to first token, overlapped execution with routed experts and whole-machine energy are open.
 
