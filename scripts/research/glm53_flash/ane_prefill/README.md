@@ -43,3 +43,29 @@ A numerical failure writes a report and returns status 1. Each shape starts a se
 For a smaller synthetic placement check, run `python ane_probe.py --tokens 128 --mlx`. The reference loader tests require only Python and NumPy.
 
 [Apple's transformer layout guidance](https://machinelearning.apple.com/research/neural-engine-transformers) · [Core ML compute units](https://developer.apple.com/documentation/coreml/mlcomputeunits/cpuandneuralengine) · [Flash serving profile](../../../../docs/glm53-flash/persistent-serving-results.md) · [Project MoE oracle](../decoder_moe/oracle.py)
+
+## Complete shared expert
+
+The full-block experiment presents both input projections, the clamped activation and the down projection to Core ML in one prediction. Its comparator keeps all intermediate activations on the MLX GPU. The checkpoint sets the upper gate clamp to 10 and clips the up branch to [-10, 10]. These operations occur before SiLU and the elementwise product. The three source projections together occupy 25.5 MiB packed and 48 MiB expanded to FP16. All tests use the same nine source tensor ranges on both machines.
+
+| Positions | M1 Ultra, Core ML CPU + NE | M1 Ultra, packed MLX | M2 Max, Core ML CPU + NE | M2 Max, packed MLX | Values outside tolerance, either host |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 1.980 ms | 0.913 ms | 2.180 ms | 2.003 ms | 428 / 131,072 |
+| 128 | 3.184 ms | 2.101 ms | 4.838 ms | 3.216 ms | 1,561 / 524,288 |
+| 256 | 15.871 ms | 3.850 ms | 6.509 ms | 4.370 ms | 3,020 / 1,048,576 |
+
+Values are warm medians over 30 alternating pairs. The last column compares Core ML outputs against native packed GPU outputs for the first prediction. Every timed pair also failed the same tolerance. At 128 positions each input position had at least one discrepancy. The largest absolute difference was 0.019043. A separate dense FP32 calculation found 462 Core ML values and two packed GPU values outside the same tolerance at that length. The component experiments establish differences and leave their allocation among weight expansion, activation rounding and backend arithmetic unresolved.
+
+Core ML preferred the Neural Engine for all seven planned operations on both hosts. A separate Instruments attempt on the projection returned no attributable execution intervals from the selected tables. The results identify requested units and compiler preference; hardware execution remains unverified. The Studio's 256-position Core ML p95 was 65.2 ms. These single-session comparisons describe the tested host-visible path. Token identity, time to first token, overlapped execution with routed experts and whole-machine energy are open.
+
+The measured configuration is an experiment. Keep the shipping path on packed MLX. Any follow-on targeting latency should track output error at each internal boundary, exercise recorded prompt activations, and measure time from shared input through the join with the routed branch. The same comparison should include the cost of duplicate resident weights and their effect on expert cache misses.
+
+```sh
+for positions in 32 128 256
+do
+    VECLIB_MAXIMUM_THREADS=2 python ane_shared_block.py --flash-checkpoint "$FLASH_ROOT" \
+        --tokens "$positions" --seed 42 --warmups 3 --repeats 30 --dense-oracle > "block-$positions.json"
+done
+```
+
+[Recorded source for the projection-only runs](https://github.com/MahdiHedhli/PulsarMLX/commit/bee7ef1c7411fe97bd6500fbb7bec5d9f7052957) · [Checkpoint activation order](../recurrent_dispatch/upstream-language.txt)

@@ -124,5 +124,24 @@ class NumericalTests(unittest.TestCase):
                 self.assertEqual(result["reason"], reason)
 
 
+class SharedBlockTests(unittest.TestCase):
+    def test_clamps_and_row_comparison(self):
+        from ane_shared_block import compare, dense_reference
+
+        x = np.array([12, -12], dtype=np.float16).reshape(1, 1, 1, 2)
+        weights = {role: np.ones((1, 1), dtype=np.float16) for role in ("gate", "up", "down")}
+        output, counts = dense_reference(x, weights, 10)
+        expected = np.array([100 / (1 + np.exp(-10.0)), 120 / (1 + np.exp(12.0))])
+        np.testing.assert_allclose(output.ravel(), expected, rtol=1e-6)
+        self.assertEqual(counts, {"gate_above_limit": 1, "gate_below_negative_limit_unclamped": 1,
+                                  "up_outside_limits": 2})
+        changed = output.copy()
+        changed[0, 0, 0, 1] += 1.0
+        result = compare(changed, output, 0.01, 0.01)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["token_positions_outside_tolerance"], 1)
+        self.assertEqual(result["max_abs_location_b_c_h_s"], [0, 0, 0, 1])
+
+
 if __name__ == "__main__":
     unittest.main()
