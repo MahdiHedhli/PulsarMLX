@@ -1,6 +1,41 @@
 # Optimization roadmap
 
-**Updated 2026-12-08 (America/New_York).** See [December 2026 research priorities](#december-2026-research-priorities) for the planner queue. The September register below records the baseline and scope at its original date.
+**Updated 2026-12-12 (America/New_York).** Start with [the current priorities](#tensorfold-priorities-for-12-december-2026). The September register and December 8 decisions retain their original scope.
+
+## TensorFold priorities for 12 December 2026
+
+**The next milestone is one independently qualified golden token from the native Rust GLM-5.3 Flash path on the M1 Ultra.** Establish repeatability, resource stability and cleanup before measuring performance. Keep the unpruned mixed 4/8 checkpoint and the independent numerical reference. A matching token ID alone cannot qualify the result.
+
+This order replaces the December 8 backlog order. It uses the existing work packages. Source review and analysis of eligible saved evidence can proceed alongside correctness work. Live experiments keep their existing owners, admission criteria and stop conditions.
+
+| Priority | Work | Decision or deliverable |
+| --- | --- | --- |
+| P0 | F020 and OPT-01, first divergence | Reduce the earliest observed mismatch to a small replay. Preserve inputs, expected words, shape, arithmetic order and build identity. Check a known-good case and a deliberately corrupted control. Report the first differing operation and value. |
+| P0 | OPT-01/03/05, GPU and storage handoff | Map Metal shared events, route visibility, buffer ownership and direct slot fills onto the synchronous Rust path. Estimate avoidable synchronization and copies separately. Use that analysis to choose one change to measure after qualification. |
+| P0 | OPT-02, cache allocation | Bound the value of sharing capacity between layers at fixed total bytes. Compare fixed and shared hindsight bounds before investing in a new online policy. |
+| P1 | OPT-02/03, prefill and early decode | Test retention of the last prompt routes, then larger prefill windows independently. Charge warming to request time and report the first eight decode steps separately. |
+| P1 | OPT-01/03/06, split execution | Compute stable resident experts while actual misses load. Preserve the original top-k reduction order. Qualify all-hit, all-miss, mixed, eviction and cancellation cases. |
+| P2 | OPT-03/06, prediction and acceleration | Consider confidence-ranked read-ahead only if demand still stalls. Profile eligible kernels per device. Treat long-prompt resident Core ML projections as a separate question. |
+| P3 | Alternative precision and devices | Defer 2-bit experts and mobile deployment. A different quantization needs a separate quality comparison. |
+
+### Why these changes come first
+
+The [M1 Ultra Python/MLX diagnostic](https://github.com/MahdiHedhli/PulsarMLX/blob/db43100cb1c01fa51386a8a9b06c4d954b529cf1/docs/glm53-flash/persistent-serving-results.md#L109-L149) measured 266.7 ms of cold reads, 57.0 ms of route synchronization, 34.6 ms of materialization and 35.0 ms of expert compute in a 404 ms instrumented step. Moving from 60 to 70 decimal GB reduced misses by 16.4% and improved sustained decode by 13.4% across 18 token-identical pairs. These measurements justify reducing misses and measuring the handoff before tuning arithmetic.
+
+**GPU handoff.** Start with the [GLM recipe](https://github.com/ashhart/TensorFold/blob/17ce68f0f26b607c2b1e5e9f41703bcbd438192c/docs/recipes/glm-5.3-flash.md#L176-L202) and the historical Python 0.6.6 [shared event and positional reads](https://github.com/ashhart/TensorFold/blob/cb2ebf0540f42604e2759b2ddef497861e928248/src/tensorfold/streaming/hostsync/hostsync.cpp#L19-L80), [worker and pool](https://github.com/ashhart/TensorFold/blob/cb2ebf0540f42604e2759b2ddef497861e928248/src/tensorfold/streaming/pool.py#L83-L205) and [slotted MoE kernels](https://github.com/ashhart/TensorFold/blob/cb2ebf0540f42604e2759b2ddef497861e928248/src/tensorfold/kernels/glm/flash/v1/stream_moe.py#L42-L115). Upstream reports 8.9 to 10.5 tok/s on a memory-limited M3 Ultra with a 64 GiB pool and different weights. The [native Zig binary](https://github.com/ashhart/TensorFold/blob/17ce68f0f26b607c2b1e5e9f41703bcbd438192c/docs/recipes/glm-5.3-flash.md#L3-L12) rejects that SSD option. Keep copied staging as the control. Verify exclusive ownership, generation checks, completion fences and failure cleanup before changing buffer lifetime. Measure event signaling separately from direct reads.
+
+**Residency.** Compare 117 slots per layer across 42 layers with a shared budget of 4,914 equal-size slots. Account for metadata and staging. Protect the full simultaneous demand. First measure the allocation effect with identical policy, then vary [demand decay](https://github.com/ThinkOffApp/TensorFold/blob/dfc9e456ce80a58ead9449ee56116dc331431ce5/zig/src/families/qwen4/expert_env.zig#L4-L15) and [distance to the next layer visit](https://github.com/ThinkOffApp/TensorFold/blob/dfc9e456ce80a58ead9449ee56116dc331431ce5/zig/src/core/fsr/cache.zig#L201-L219) separately. Distance cannot distinguish victims within one layer. Hindsight uses future information and only bounds potential savings.
+
+**Prefill and decode.** The [phone comparison](https://github.com/ThinkOffApp/TensorFold/blob/dfc9e456ce80a58ead9449ee56116dc331431ce5/docs/ios-phone.md#reading-long-prompts) cut a 163-token prompt from 24.3 to 13.7 seconds against 16-token windows. [PulsarMLX already deduplicates](https://github.com/MahdiHedhli/PulsarMLX/blob/db43100cb1c01fa51386a8a9b06c4d954b529cf1/scripts/research/glm53_flash/dogfood/pulsar_slot_store.py#L742-L759) inside 256-token chunks. On longer prompts, compare 256, 512 and 1,024 tokens while retaining bounded waves. In a separate trial, favor experts from the [final prompt row](https://github.com/ThinkOffApp/TensorFold/blob/dfc9e456ce80a58ead9449ee56116dc331431ce5/zig/src/families/qwen4/prefill_layer_major.zig#L484-L508) without issuing extra reads. Preserve kernel selection on short final waves and [the previous failure](https://github.com/MahdiHedhli/PulsarMLX/blob/db43100cb1c01fa51386a8a9b06c4d954b529cf1/docs/glm53-flash/persistent-serving-results.md#L166-L173). Test the [split execution command-buffer boundary](https://github.com/ThinkOffApp/TensorFold/blob/dfc9e456ce80a58ead9449ee56116dc331431ce5/zig/src/families/qwen4/expert_split.zig#L1-L20) for stale data.
+
+### Controls for interpreting results
+
+- Count demanded, issued, returned, useful, late, cancelled and wasted reads. Separate logical payload from physical storage traffic. Measure exposed wait, time to first visible answer, p50/p95 decode, successful completion time, memory pressure and swap. Compare identical tokens, stops, weights and initial state with drafting off. Keep forced workloads separate from free generation.
+- The [app pin](https://github.com/ThinkOffApp/tensorfold-iphone/blob/062cc60acd3b6079c9c17ba644f9cf6bb7349fd6/ENGINE_PINS.json) identifies the [phone engine](https://github.com/ThinkOffApp/TensorFold/blob/dfc9e456ce80a58ead9449ee56116dc331431ce5/docs/ios-phone.md). Its faster runs combine [lossy expert conversion](https://github.com/ThinkOffApp/TensorFold/blob/dfc9e456ce80a58ead9449ee56116dc331431ce5/zig/src/families/qwen4/expert_q2.zig#L1-L16), lower resident precision, larger caches and new kernels. If every selected expert misses the cache, the routed payload is about 540 MiB/token for Qwen4 NVFP4, 300 MiB for Q2 and 4,536 MiB for our GLM. These are [calculated payloads](https://github.com/ThinkOffApp/TensorFold/blob/dfc9e456ce80a58ead9449ee56116dc331431ce5/tools/ios/decode_bytes.py#L101-L112) using [GLM slot sizes](https://github.com/MahdiHedhli/PulsarMLX/blob/db43100cb1c01fa51386a8a9b06c4d954b529cf1/docs/glm53-flash/persistent-serving-results.md#L158-L161). Phone speeds do not predict Mac performance.
+- Keep Qwen4 embedding residency isolated on the M2 Max. Reuse the [PLE gate regression](https://github.com/ashhart/TensorFold/issues/7371) as a test design. Preserve Feature 021, the separate Qwen3.8 combined paging work, and existing numerical exclusions. Count [Core ML work](https://github.com/ThinkOffApp/TensorFold/blob/dfc9e456ce80a58ead9449ee56116dc331431ce5/zig/src/families/qwen4/metal_gpu.zig#L166-L195) as ANE execution only with device evidence.
+- Study the Apache-2.0 engines separately from the [AGPL-3.0-only application](https://github.com/ThinkOffApp/tensorfold-iphone/blob/062cc60acd3b6079c9c17ba644f9cf6bb7349fd6/README.md#licences). Record the source revision and applicable notices for any reused code.
+
+## September 2026 baseline
 
 This register captures the concrete optimization ideas from the latest project
 feedback discussion: routing-trace-driven hot/cold residency, cache-capacity
@@ -182,7 +217,7 @@ composition gates distinct from throughput benchmarking.
 
 ## December 2026 research priorities
 
-**Decision recorded 2026-12-08.** GLM-5.3 Flash remains the first native Rust target on the 128 GB M1 Ultra. The 64 GB M2 Max has two complementary Qwen experiments. Qwen4-35B-A3B isolates embedding-table access with the backbone resident. The larger pinned Qwen3.8-Flash-Next tests embedding and expert paging together. These are planner backlog entries. The active native qualification and the separate ANE experiment retain their own scope.
+**Historical order recorded 2026-12-08.** The [December 12 priorities](#tensorfold-priorities-for-12-december-2026) govern new scheduling. GLM-5.3 Flash remains the first native Rust target on the 128 GB M1 Ultra. The 64 GB M2 Max has two complementary Qwen experiments. Qwen4-35B-A3B isolates embedding-table access with the backbone resident. The larger pinned Qwen3.8-Flash-Next tests embedding and expert paging together. These are planner backlog entries. The active native qualification and the separate ANE experiment retain their own scope.
 
 | Order | Existing work | Planner deliverable | Decision it supports |
 | --- | --- | --- | --- |
