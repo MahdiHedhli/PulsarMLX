@@ -92,7 +92,16 @@ impl Metal {
     }
     /// Preserve the primary operation failure and report shutdown independently.
     pub fn finish_after<T>(self, operation: R<T>) -> R<(T, serde_json::Value)> {
+        self.finish_with_closeout(operation, |_| {})
+    }
+    /// Observe the exact shutdown result before normal error combination.
+    pub fn finish_with_closeout<T>(
+        self,
+        operation: R<T>,
+        record: impl FnOnce(&R<serde_json::Value>),
+    ) -> R<(T, serde_json::Value)> {
         let cleanup = self.finish_context(operation.is_err());
+        record(&cleanup);
         combine(operation, cleanup)
     }
     fn finish_context(self, operation_failed: bool) -> R<serde_json::Value> {
