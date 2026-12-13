@@ -205,6 +205,7 @@ dependencies = [
  "gguf",
  "kernels",
  "libc",
+ "mlx-affine",
  "quant",
  "serde_json",
  "sha2",
@@ -692,6 +693,7 @@ name = "mlx-backend"
 version = "0.1.0"
 dependencies = [
  "backend",
+ "engine",
  "gguf",
  "libc",
  "serde",

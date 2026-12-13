@@ -16,6 +16,8 @@
 /// CPU host orchestration; native backend attachment remains separately gated.
 pub use backend::step as host_step;
 
+pub mod qwen4_pager;
+
 mod f017_oracle_generated;
 pub mod f017_parity;
 pub mod f017_soak;

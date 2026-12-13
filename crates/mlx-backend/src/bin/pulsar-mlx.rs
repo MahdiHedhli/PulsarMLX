@@ -242,6 +242,11 @@ fn synthetic_generation_error(error: &str) -> String {
 
 fn run(arguments: Vec<OsString>) -> Result<(), String> {
     match arguments.first().and_then(|value| value.to_str()) {
+        Some("qwen4-row-pager") => {
+            if arguments.len() != 4 { return Err("usage: pulsar-mlx qwen4-row-pager FIXTURE ROW_IDENTITIES SLOTS_PER_HEAD".into()); }
+            let slots = arguments[3].to_str().ok_or("invalid slots")?.parse::<usize>().map_err(|e| e.to_string())?;
+            engine::qwen4_pager::serve(Path::new(&arguments[1]), Path::new(&arguments[2]), slots)
+        }
         Some("device-smoke") => run_device_smoke(parse_device_smoke(arguments)?),
         Some("validate-fixtures") => run_validate_fixtures(parse_validate_fixtures(arguments)?),
         Some("validate-synthetic-moe") => {

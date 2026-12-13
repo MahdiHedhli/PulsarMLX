@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+engine = { path = "../engine" }
 backend = { path = "../backend" }
 gguf = { path = "../gguf" }
 libc = "0.2"
