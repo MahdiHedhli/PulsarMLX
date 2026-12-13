@@ -17,7 +17,7 @@ extern "C" {
         stream: crate::ffi::mlx_stream,
     ) -> i32;
     fn studio017_limits() -> i32;
-    fn studio017_affine4(
+    fn studio017_affine4_checked_v2(
         x: *const u16,
         w: *const u8,
         s: *const u8,
@@ -26,7 +26,24 @@ extern "C" {
         n: i32,
         out: *mut u16,
         stream: crate::ffi::mlx_stream,
+        event: unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            *const std::ffi::c_char,
+            i32,
+            bool,
+        ) -> i32,
+        events: *mut std::ffi::c_void,
+        retained: *mut *mut std::ffi::c_void,
     ) -> i32;
+    fn studio017_affine4_release_quiesced(
+        bundle: *mut std::ffi::c_void,
+        event: unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            *const std::ffi::c_char,
+            i32,
+            bool,
+        ) -> i32,
+    );
 }
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -71,25 +88,139 @@ impl Metal {
         copied_tile(&self.ctx, m.cols, m.bits, n, &pw, &sc, &bi, x)
     }
     pub fn finish(self) -> R<serde_json::Value> {
-        let (bytes, reads) = self.src.finish().map_err(err)?;
-        self.ctx.synchronize().map_err(err)?;
-        let peak = native::peak_memory().map_err(err)?;
-        drop(self);
-        native::drain_residual_error("studio017 teardown");
-        let (live, freed) = native::handle_census();
-        if live != 0
-            || native::double_free_attempts() != 0
-            || !native::cleanup_errors().is_empty()
-            || native::handler_messages() != 0
-            || peak > 512 << 20
-        {
-            return Err("native cleanup/allocator".into());
-        }
-        Ok(
-            serde_json::json!({"logical_bytes":bytes,"reads":reads,"native_allocator_peak":peak,"affine_handles_freed":freed,"affine_live":live}),
-        )
+        self.finish_context(false)
+    }
+    /// Preserve the primary operation failure and report shutdown independently.
+    pub fn finish_after<T>(self, operation: R<T>) -> R<(T, serde_json::Value)> {
+        let cleanup = self.finish_context(operation.is_err());
+        combine(operation, cleanup)
+    }
+    fn finish_context(self, operation_failed: bool) -> R<serde_json::Value> {
+        let source = self.src.finish().map_err(err);
+        finish_context(self.ctx, source, operation_failed)
     }
 }
+
+// The graph propagates string errors. This exact internal stop signal
+// prevents the bridge from promoting a release-only failure into an operation
+// failure. The detailed release record remains in the cleanup ledger.
+const AFFINE_CLEANUP_STOP: &str = "affine4 stopped after release/drain failure";
+
+fn combine<T>(operation: R<T>, cleanup: R<serde_json::Value>) -> R<(T, serde_json::Value)> {
+    match (operation, cleanup) {
+        (Ok(value), Ok(receipt)) => Ok((value, receipt)),
+        (Ok(_), Err(teardown)) => Err(teardown),
+        (Err(primary), Ok(_)) => Err(primary),
+        (Err(primary), Err(teardown)) if primary == AFFINE_CLEANUP_STOP => Err(teardown),
+        (Err(primary), Err(teardown)) => Err(format!("{primary} | shutdown: {teardown}")),
+    }
+}
+
+fn finish_context(
+    ctx: NativeContext,
+    source: R<(u64, u64)>,
+    operation_failed: bool,
+) -> R<serde_json::Value> {
+    // Attempt every final check. A failed source check or synchronization must
+    // not skip drop, the final handle census, or the original failure.
+    // A residual callback must not be consumed by the first shutdown call
+    // and falsely assigned to its synchronization.
+    native::drain_residual_error("unconsumed callback at shutdown entry");
+    let sync = ctx.synchronize().map_err(err);
+    let peak = native::peak_memory().map_err(err);
+    drop(ctx);
+    native::drain_residual_error("studio017 teardown");
+    let (live, freed) = native::handle_census();
+    let messages = native::handler_messages();
+    let operation_messages = native::affine_operation_messages();
+    let cleanup = native::cleanup_errors();
+    let mut errors = Vec::new();
+    if let Err(e) = &source {
+        errors.push(format!("source closeout: {e}"));
+    }
+    if let Err(e) = sync {
+        errors.push(format!("shutdown synchronization: {e}"));
+    }
+    match &peak {
+        Err(e) => errors.push(format!("allocator query: {e}")),
+        Ok(n) if *n > 512 << 20 => errors.push(format!("allocator peak {n} > 512 MiB")),
+        _ => {}
+    }
+    if live != 0 || native::double_free_attempts() != 0 {
+        errors.push(format!(
+            "Rust-owned arrays live={live}, double_free_attempts={}",
+            native::double_free_attempts()
+        ));
+    }
+    if !cleanup.is_empty() {
+        errors.push(format!("release/drain errors: {cleanup:?}"));
+    }
+    let consumed = native::consumed_handler_messages();
+    if messages != consumed {
+        errors.push(format!("unattributed handler callbacks: total={messages}, consumed at specific calls={consumed}"));
+    } else if !operation_failed && messages != 0 && errors.is_empty() {
+        errors.push(format!(
+            "successful forward with nonzero handler count: {messages}"
+        ));
+    }
+    if !errors.is_empty() {
+        return Err(errors.join(" | "));
+    }
+    let (bytes, reads) = source?;
+    Ok(
+        serde_json::json!({"logical_bytes":bytes,"reads":reads,"native_allocator_peak":peak?,
+        "affine_handles_freed":freed,"affine_live":live,"handler_messages":messages,
+        "consumed_handler_messages":consumed,"affine_operation_messages":operation_messages}),
+    )
+}
+
+#[derive(Default)]
+struct AffineEvents {
+    primary: Option<String>,
+    cleanup_failed: bool,
+}
+unsafe fn release_retained_affine4(bundle: *mut std::ffi::c_void) {
+    unsafe { studio017_affine4_release_quiesced(bundle, affine_event) }
+}
+
+unsafe extern "C" fn affine_event(
+    state: *mut std::ffi::c_void,
+    call: *const std::ffi::c_char,
+    status: i32,
+    cleanup: bool,
+) -> i32 {
+    // Both pointers are supplied by this synchronous bridge. C labels are
+    // constant NUL-terminated strings; the Rust state remains borrowed here.
+    let name = unsafe { std::ffi::CStr::from_ptr(call) }.to_string_lossy();
+    if cleanup {
+        if native::affine_cleanup_status(&name, status) {
+            return 0;
+        }
+        if !state.is_null() {
+            unsafe {
+                (*state.cast::<AffineEvents>()).cleanup_failed = true;
+            }
+        }
+        return 4;
+    }
+    let message = native::affine_operation_message();
+    if status == 0 && message.is_none() {
+        return 0;
+    }
+    let error = unsafe { &mut (*state.cast::<AffineEvents>()).primary };
+    if error.is_none() {
+        let message = message.map(|m| format!(": {m}")).unwrap_or_default();
+        *error = Some(format!(
+            "packed BF16 affine4 {name} status {status}{message}"
+        ));
+    }
+    if status == 0 {
+        1
+    } else {
+        status
+    }
+}
+
 impl Provider for Metal {
     fn linear(&mut self, path: &str, g: Option<usize>, x: &[f32]) -> R<Vec<f32>> {
         if path.ends_with(".mlp.gate") {
@@ -201,8 +332,14 @@ pub(crate) fn copied_tile(
         // SAFETY: ctx stays borrowed for this synchronous call on its owning
         // thread. affine4 neither retains nor frees the stream, and evaluates
         // and synchronizes it before copying output, including after 8-bit ops.
+        native::check_affine_entry().map_err(err)?;
+        if ctx.has_deferred_release() {
+            return Err("unconfirmed prior affine4 stream completion".into());
+        }
+        let mut events = AffineEvents::default();
+        let mut retained = std::ptr::null_mut();
         let rc = unsafe {
-            studio017_affine4(
+            studio017_affine4_checked_v2(
                 input.as_ptr(),
                 pw.as_ptr(),
                 sc.as_ptr(),
@@ -211,15 +348,26 @@ pub(crate) fn copied_tile(
                 n as i32,
                 out.as_mut_ptr(),
                 ctx.borrowed_stream(),
+                affine_event,
+                std::ptr::from_mut(&mut events).cast(),
+                &mut retained,
             )
         };
+        if !retained.is_null() {
+            // SAFETY: the C bridge transferred ownership to the prechecked
+            // single slot on the same-thread context. Release needs a successful drain.
+            unsafe {
+                ctx.retain_until_sync(retained, release_retained_affine4);
+            }
+        }
         if rc != 0 {
-            native::drain_residual_error("affine4 Metal kernel");
-            eprintln!("affine4 error: {:?}", native::cleanup_errors());
-            return Err(format!(
-                "packed BF16 affine4 status {rc}: handler count {}",
-                native::handler_messages()
-            ));
+            return Err(events.primary.unwrap_or_else(|| {
+                if events.cleanup_failed {
+                    AFFINE_CLEANUP_STOP.to_owned()
+                } else {
+                    format!("packed BF16 affine4 bridge status {rc}")
+                }
+            }));
         }
         return decode(
             "BF16",

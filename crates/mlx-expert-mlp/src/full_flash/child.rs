@@ -238,8 +238,8 @@ pub fn run() -> R<()> {
         routes: vec![],
         bytes: 0,
     };
-    let (logits, id) = graph::forward(&mut device, &mut w, 154820)?;
-    let cleanup = device.finish()?;
+    let forward = graph::forward(&mut device, &mut w, 154820);
+    let ((logits, id), cleanup) = device.finish_after(forward)?;
     let after = observe_images(policy, operation, "after")?;
     let observed = after["noncache_images"]
         .as_object()
