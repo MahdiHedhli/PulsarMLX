@@ -127,6 +127,24 @@ def main():
     assert 0 <= token < 154880 and not any(dest.iterdir())
     sys.path[:0] = [loader, upstream, site]
     import mlx.core as mx
+    try:
+        return capture(mx, parity, token, dest, site, pack)
+    finally:
+        # Flush in this process on success and on Python exceptions, after
+        # releasing the local graph. Preserve the original failure if both fail.
+        failed = sys.exc_info()[0] is not None
+        try:
+            try:
+                mx.synchronize()
+            finally:
+                mx.clear_cache()
+        except Exception:
+            if not failed:
+                raise
+            print("MLX teardown failed after capture failure", file=sys.stderr)
+
+
+def capture(mx, parity, token, dest, site, pack):
     import numpy as np
     import run_offload
     checked(run_offload, "loader")

@@ -17,6 +17,8 @@ extern "C" {
         stream: crate::ffi::mlx_stream,
     ) -> i32;
     fn studio017_limits() -> i32;
+    #[cfg(pulsar_diagnostic)]
+    fn mlx_clear_cache() -> i32;
     fn studio017_affine4_checked_v2(
         x: *const u16,
         w: *const u8,
@@ -138,12 +140,20 @@ fn finish_context(
     let sync = ctx.synchronize().map_err(err);
     let peak = native::peak_memory().map_err(err);
     drop(ctx);
+    // SAFETY: the linked MLX C ABI takes no arguments. Only release the
+    // diagnostic child's cache, after synchronization and context drop.
+    #[cfg(pulsar_diagnostic)]
+    let cache_status = unsafe { mlx_clear_cache() };
     native::drain_residual_error("studio017 teardown");
     let (live, freed) = native::handle_census();
     let messages = native::handler_messages();
     let operation_messages = native::affine_operation_messages();
     let cleanup = native::cleanup_errors();
     let mut errors = Vec::new();
+    #[cfg(pulsar_diagnostic)]
+    if cache_status != 0 {
+        errors.push(format!("MLX cache clear failed: {cache_status}"));
+    }
     if let Err(e) = &source {
         errors.push(format!("source closeout: {e}"));
     }

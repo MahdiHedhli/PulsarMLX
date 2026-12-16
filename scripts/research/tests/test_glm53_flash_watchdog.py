@@ -1,82 +1,108 @@
-"""Offline (stdlib) validation of the memory-pressure watchdog on synthetic samples and a harmless target: each trigger
-(compressor growth, swap growth, critical pressure) fires at its frozen threshold inside the rolling window and not
-below it; the target receives SIGTERM once; a target that exits on its own ends the watch; the status file records
-the decision."""
+"""Synthetic watchdog decisions and process-local diagnostic cleanup."""
+import contextlib
+import importlib.util
+import io
 import json
-import os
-import signal
-import subprocess
 import sys
 import tempfile
-import time
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
-ROOT = Path(__file__).resolve().parents[3]
-WD = ROOT / 'scripts/research/glm53_flash/dogfood/watchdog.py'
+DOG = Path(__file__).resolve().parents[1] / "glm53_flash/dogfood"
 
 
-def samples(kind, n=14, step=5.0):
-    out = []
-    for i in range(n):
-        s = {'t': 1000.0 + i * step, 'compressor_gib': 10.0, 'swap_used_mib': 500.0, 'free_pct': 60, 'free_gib': 2.0, 'active_gib': 40.0, 'wired_gib': 3.0, 'swapouts': 0}
-        if kind == 'comp' and i >= 8:
-            s['compressor_gib'] = 10.0 + 0.3 * (i - 7)          # +1.8 GiB by i=13 within 60 s -> trigger at i=11 (1.2 > 1.0)
-        if kind == 'comp-slow' and i >= 1:
-            s['compressor_gib'] = 10.0 + 0.05 * i                # +0.65 GiB over the window: no trigger
-        if kind == 'swap' and i >= 6:
-            s['swap_used_mib'] = 500.0 + 100.0 * (i - 5)         # +300 MiB at i=8 -> trigger
-        if kind == 'pressure' and i == 5:
-            s['free_pct'] = 4
-        out.append(s)
-    return out
+def module(name):
+    spec = importlib.util.spec_from_file_location(name, DOG / (name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+wd = module("watchdog")
+GIB = wd.GIB
+
+
+def sample(t=0, pressure=1, swap=0, compressor=0, anon=0):
+    return dict(t=t, pressure_level=pressure, swap_bytes=73 * GIB + swap,
+                compressor_bytes=5 * GIB + compressor, anonymous_bytes=17 * GIB + anon,
+                wired_bytes=10 * GIB, memsize_bytes=32 * GIB, free_gib=0, free_pct=0)
 
 
 class Watchdog(unittest.TestCase):
-    def run_wd(self, kind, extra=()):
-        d = tempfile.mkdtemp(); feed = os.path.join(d, 'feed.json'); json.dump(samples(kind), open(feed, 'w'))
-        target = subprocess.Popen([sys.executable, '-c', 'import signal,time,sys\nsignal.signal(signal.SIGTERM, lambda *a: sys.exit(15))\ntime.sleep(60)'])
-        try:
-            p = subprocess.run([sys.executable, '-I', '-B', str(WD), '--pid', str(target.pid), '--status', os.path.join(d, 's.json'), '--log', os.path.join(d, 'l.jsonl'), '--synthetic', feed, *extra], capture_output=True, text=True, timeout=60)
-            status = json.load(open(os.path.join(d, 's.json'))); log = [json.loads(l) for l in open(os.path.join(d, 'l.jsonl'))]
-            return p.returncode, status, log, target
-        finally:
-            if target.poll() is None:
-                target.send_signal(signal.SIGTERM)
-            target.wait(10)
+    def run_wd(self, *samples):
+        with tempfile.TemporaryDirectory() as d:
+            feed, status, log = (Path(d) / n for n in ("feed", "status", "log"))
+            feed.write_text(json.dumps(samples))
+            with patch.object(wd.os, "kill", side_effect=AssertionError("real signal")):
+                rc = wd.main(["--synthetic", str(feed), "--status", str(status), "--log", str(log)])
+            result = json.loads(status.read_text())
+            self.assertEqual(sum(json.loads(s)["event"] == "trigger"
+                                 for s in log.read_text().splitlines()), int(rc == 1))
+            self.assertFalse((Path(d) / "status.tmp").exists())
+            return rc, result
 
-    def test_compressor_growth_triggers_within_window(self):
-        rc, status, log, target = self.run_wd('comp')
-        self.assertEqual(rc, 1); self.assertEqual(status['state'], 'TERMINATED'); self.assertIn('compressor', status['trigger'])
-        self.assertEqual(target.returncode, 15, 'target did not get SIGTERM')
-        self.assertEqual(sum(1 for e in log if e['event'] == 'trigger'), 1)
-        self.assertAlmostEqual(status['rolling']['d_comp_gib'], 1.2, places=6)
+    def test_pressure_only_admission(self):
+        for level in [2, 4]:
+            self.assertEqual(self.run_wd(sample(pressure=level))[0], 3)
+        rc, result = self.run_wd(sample(), sample(1, anon=GIB))
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["baseline"]["available_bytes"], 0)
+        self.assertEqual(result["sample"]["available_bytes"], -GIB)
 
-    def test_slow_growth_does_not_trigger(self):
-        rc, status, log, target = self.run_wd('comp-slow')
-        self.assertEqual(rc, 0); self.assertEqual(status['state'], 'FEED_DONE'); self.assertLess(status['rolling']['d_comp_gib'], 1.0)
-        self.assertFalse(any(e['event'] == 'trigger' for e in log))
+    def test_swap_and_compressor_strict_fixed_baseline(self):
+        for name, limit in [("swap", GIB), ("compressor", 4 * GIB)]:
+            feed = [sample(), sample(1, **{name: -GIB}), sample(90, **{name: limit})]
+            self.assertEqual(self.run_wd(*feed)[0], 0)
+            rc, result = self.run_wd(*feed, sample(180, **{name: limit + 1}))
+            self.assertEqual(rc, 1)
+            self.assertIn(name, result["trigger"])
+            self.assertEqual(result["sample"][name + "_growth_bytes"], limit + 1)
 
-    def test_swap_growth_triggers(self):
-        rc, status, log, target = self.run_wd('swap')
-        self.assertEqual(rc, 1); self.assertIn('swap', status['trigger']); self.assertEqual(target.returncode, 15)
+    def test_sustained_warning_resets_and_critical_is_immediate(self):
+        feed = [sample(), sample(1, 2), sample(5.999, 2), sample(6), sample(7, 2),
+                sample(11.999, 2)]
+        self.assertEqual(self.run_wd(*feed)[0], 0)
+        rc, result = self.run_wd(*feed, sample(12, 2))
+        self.assertEqual(rc, 1)
+        self.assertIn("5 seconds", result["trigger"])
+        rc, result = self.run_wd(sample(), sample(0.1, 4))
+        self.assertEqual(rc, 1)
+        self.assertIn("level 4", result["trigger"])
 
-    def test_pressure_signal_triggers(self):
-        rc, status, log, target = self.run_wd('pressure')
-        self.assertEqual(rc, 1); self.assertIn('memory_pressure', status['trigger'])
+    def test_leak_is_a_finding_only(self):
+        for delta in [0, GIB, GIB + 1]:
+            with patch.object(wd.time, "sleep") as sleep, patch.object(
+                    wd, "read_vm_stat", return_value=sample(10, 4, swap=8*GIB, anon=delta)):
+                result = wd.after_cleanup(sample())
+            sleep.assert_called_once_with(10)
+            self.assertEqual(result["delta_bytes"], delta)
+            self.assertEqual(result["leak_finding"], delta > GIB)
+            self.assertIsNone(wd.admission(sample(anon=delta, swap=8*GIB)))
 
-    def test_target_exit_ends_watch(self):
-        d = tempfile.mkdtemp(); feed = os.path.join(d, 'feed.json'); json.dump(samples('comp'), open(feed, 'w'))
-        target = subprocess.Popen([sys.executable, '-c', 'pass']); target.wait(10)
-        p = subprocess.run([sys.executable, '-I', '-B', str(WD), '--pid', str(target.pid), '--status', os.path.join(d, 's.json'), '--log', os.path.join(d, 'l.jsonl'), '--synthetic', feed], capture_output=True, text=True, timeout=60)
-        self.assertEqual(p.returncode, 0); self.assertEqual(json.load(open(os.path.join(d, 's.json')))['state'], 'TARGET_EXITED')
+    def test_packed_cleanup_success_and_failure(self):
+        packed = module("capture_packed")
+        for failure in [False, True]:
+            mx = types.ModuleType("mlx.core")
+            mx.synchronize, mx.clear_cache = Mock(), Mock()
+            mlx = types.ModuleType("mlx")
+            mlx.core = mx
+            with tempfile.TemporaryDirectory() as d, patch.dict(sys.modules, {"mlx": mlx, "mlx.core": mx}), \
+                    patch.object(sys, "path", list(sys.path)), \
+                    patch.object(sys, "argv", ["capture_packed", "--g1", "9703", d, d, d, d, d]), \
+                    patch.object(sys, "flags", types.SimpleNamespace(isolated=1, no_site=1, optimize=0)), \
+                    patch.object(packed.os, "umask"), patch.object(packed, "capture") as run:
+                if failure:
+                    run.side_effect = ValueError("primary")
+                    mx.synchronize.side_effect = RuntimeError("secondary")
+                    with self.assertRaisesRegex(ValueError, "primary"), contextlib.redirect_stderr(io.StringIO()):
+                        packed.main()
+                else:
+                    packed.main()
+                mx.synchronize.assert_called_once_with()
+                mx.clear_cache.assert_called_once_with()
 
-    def test_headroom_refusal_uses_real_host_numbers(self):
-        """A ceiling larger than the machine is refused before any watch starts (the check runs on the live host)."""
-        d = tempfile.mkdtemp()
-        p = subprocess.run([sys.executable, '-I', '-B', str(WD), '--pid', str(os.getpid()), '--status', os.path.join(d, 's.json'), '--log', os.path.join(d, 'l.jsonl'), '--ceiling-gib', '100000'], capture_output=True, text=True, timeout=60)
-        self.assertEqual(p.returncode, 3); self.assertEqual(json.load(open(os.path.join(d, 's.json')))['state'], 'HEADROOM_REFUSED')
 
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()
