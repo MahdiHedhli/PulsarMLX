@@ -171,6 +171,19 @@ pub struct Metal {
 impl Metal {
     pub fn open(root: &Path, snapshot: &str, w: &serde_json::Value) -> R<Self> {
         let src = FlashRows::new_checked_text(root, snapshot, w).map_err(err)?;
+        Self::open_source(src)
+    }
+    #[cfg(pulsar_diagnostic)]
+    pub fn open_prompt(
+        root: &Path,
+        snapshot: &str,
+        w: &serde_json::Value,
+        positions: usize,
+    ) -> R<Self> {
+        let src = FlashRows::new_checked_prompt(root, snapshot, w, positions).map_err(err)?;
+        Self::open_source(src)
+    }
+    fn open_source(src: FlashRows) -> R<Self> {
         native::ensure_error_handler();
         if !native::metal_available().map_err(err)? {
             return Err("Metal unavailable".into());

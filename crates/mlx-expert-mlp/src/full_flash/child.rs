@@ -241,11 +241,12 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
             });
         }
         ffi::verify_abi()?;
-        let mut device = provider::Metal::open(
-            source,
-            "a2b1a6822bf21b8459952e1a0124d00b44f8008167c09f3dbf5099eb4d98deea",
-            &witness,
-        )?;
+        let snapshot = "a2b1a6822bf21b8459952e1a0124d00b44f8008167c09f3dbf5099eb4d98deea";
+        let mut device = if count > 1 {
+            provider::Metal::open_prompt(source, snapshot, &witness, chunk.len())?
+        } else {
+            provider::Metal::open(source, snapshot, &witness)?
+        };
         let start = std::time::Instant::now();
         device.rows = cache.take();
         let batch = if count > 1 {
@@ -291,9 +292,12 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
             }
             sink.file("index.json", &serde_json::to_vec(&index).map_err(err)?)?;
         }
-        let (ids, _) = finished?;
+        let (ids, receipt) = finished?;
         if count > 1 {
-            println!("batched prompt complete {count} ns {elapsed}");
+            println!(
+                "batched prompt complete {count} ns {elapsed} logical bytes {} reads {}",
+                receipt["logical_bytes"], receipt["reads"]
+            );
             position += count;
             continue;
         }

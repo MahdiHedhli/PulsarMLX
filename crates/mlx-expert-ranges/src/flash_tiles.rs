@@ -6,6 +6,7 @@ const MAX_READ: usize = 4 * 1024 * 1024;
 const MAX_TRAFFIC: u64 = 14_500_000_000;
 pub struct FlashRows {
     src: BoundedSource,
+    traffic_limit: u64,
 }
 pub struct Matrix {
     pub rows: usize,
@@ -36,7 +37,10 @@ impl FlashRows {
             }
             f.check()?;
         }
-        Ok(Self { src })
+        Ok(Self {
+            src,
+            traffic_limit: MAX_TRAFFIC,
+        })
     }
     /// Admit the full real text model while only immutable metadata has been read.
     pub fn new_checked_text(
@@ -46,6 +50,23 @@ impl FlashRows {
     ) -> Result<Self> {
         let rows = Self::new(path, snapshot, witness)?;
         super::text_config::admit(&rows.src)?;
+        Ok(rows)
+    }
+    /// Only a joined diagnostic prefill reads multiple prompt positions
+    /// through a single descriptor set. Preserve the same aggregate ceiling
+    /// as those positions read separately. Never count future decode tokens.
+    #[cfg(pulsar_diagnostic)]
+    pub fn new_checked_prompt(
+        path: &Path,
+        snapshot: &str,
+        witness: &serde_json::Value,
+        positions: usize,
+    ) -> Result<Self> {
+        if !(2..=255).contains(&positions) {
+            return Err(refusal("BUDGET", "prompt length"));
+        }
+        let mut rows = Self::new_checked_text(path, snapshot, witness)?;
+        rows.traffic_limit = MAX_TRAFFIC * positions as u64;
         Ok(rows)
     }
     fn fetch(&self, s: ByteSlice, off: u64, n: u64) -> Result<Vec<u8>> {
@@ -68,7 +89,7 @@ impl FlashRows {
                 .src
                 .requested_payload_bytes()
                 .checked_add(n)
-                .is_none_or(|v| v > MAX_TRAFFIC)
+                .is_none_or(|v| v > self.traffic_limit)
         {
             return Err(refusal("BUDGET", "range outside receipt"));
         }
