@@ -350,6 +350,27 @@ fn moe(
     }
     Ok(sum)
 }
+// The packed vector delta kernel gives each of its 32 SIMD lanes four
+// consecutive keys. For D=128 the retained state agrees closely with a
+// reduction of adjacent partials. Leave unrelated projections alone.
+fn delta_dot(x: &[f32], y: &[f32]) -> f32 {
+    if x.len() != 128 || y.len() != 128 {
+        return dot(x, y);
+    }
+    let mut lanes = [0.0f32; 32];
+    for ((a, b), partial) in x.chunks_exact(4).zip(y.chunks_exact(4)).zip(&mut lanes) {
+        for i in 0..4 {
+            *partial = a[i].mul_add(b[i], *partial);
+        }
+    }
+    for width in [16, 8, 4, 2, 1] {
+        for j in 0..width {
+            lanes[j] = lanes[2 * j] + lanes[2 * j + 1];
+        }
+    }
+    lanes[0]
+}
+
 /// Decay the entire [value,key] state before updating it. A separate test calls
 /// this same primitive with nonzero initial state because decay is invisible at cold zero.
 fn delta_step(
@@ -366,11 +387,11 @@ fn delta_step(
         for (t, g) in row.iter_mut().zip(decay) {
             *t *= *g;
         }
-        let delta = (v[j] - dot(row, k)) * beta;
+        let delta = (v[j] - delta_dot(row, k)) * beta;
         for (a, b) in row.iter_mut().zip(k) {
             *a = b.mul_add(delta, *a);
         }
-        y[j] = bf(dot(row, q));
+        y[j] = bf(delta_dot(row, q));
     }
     y
 }
@@ -742,6 +763,23 @@ mod tests {
         assert!(selected(&raw, &corrected, &[0, 3], 2).is_err());
         assert!(selected(&raw, &corrected, &[0, 0], 2).is_err());
     }
+    #[test]
+    fn delta_dot_uses_contiguous_quads_then_adjacent_pairs() {
+        let ones = [1.; 128];
+        // 2^24 + 1 is halfway between adjacent F32 values. Summing
+        // opposite signs first would instead give 2 on both fixtures.
+        for stride in [1, 4] {
+            let mut x = [0.; 128];
+            x[0] = 16_777_216.;
+            x[stride] = 1.;
+            x[2 * stride] = -16_777_216.;
+            x[3 * stride] = 1.;
+            assert_eq!(delta_dot(&x, &ones), 1.);
+            assert_eq!(dot(&x, &ones), 2.);
+        }
+        assert_eq!(delta_dot(&[2., 4.], &[1., 2.]), 10.);
+    }
+
     #[test]
     fn nonzero_prior_state_discriminates_forget_axis_and_value_major_order() {
         // q=[1,0], k=[0,1]; state [[4,8],[2,6]] times per-column [.5,.25].
