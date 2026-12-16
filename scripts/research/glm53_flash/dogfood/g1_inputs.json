@@ -1,0 +1,60 @@
+{
+  "scope": "D-B G1 first greedy token, 2026-12-15 ET",
+  "checkpoint": "d43ea8b407ce4e9c25e6ac9baec3feab70d9f5f3",
+  "source": "b1e64147916eebb7954a73d1dbed24c64ffef7b8",
+  "candidate": "H1 only. Fresh cold Rust graph and packed MLX for each input. No diagnostic rows reused.",
+  "input": "Exactly one vocabulary ID, position zero, no special tokens or chat template. Validate literal encodings without special tokens.",
+  "primary": [
+    [
+      "Hello",
+      9703
+    ],
+    [
+      "The",
+      785
+    ],
+    [
+      "Why",
+      10229
+    ],
+    [
+      "Paris",
+      59190
+    ],
+    [
+      "1",
+      16
+    ],
+    [
+      "def",
+      750
+    ],
+    [
+      "True",
+      2514
+    ],
+    [
+      "!",
+      0
+    ]
+  ],
+  "reserve": [
+    [
+      "Cat",
+      26715
+    ],
+    [
+      "import",
+      474
+    ],
+    [
+      "Yes",
+      9450
+    ],
+    [
+      "Blue",
+      10326
+    ]
+  ],
+  "criteria": "All eight eligible greedy IDs must match. Stable first maximum. Replace only when packed first-minus-second distance is less than two BF16 steps, using reserves in declared order. Exhaustion leaves G1 incomplete. Report Rust minus packed at both packed top IDs and both Rust top IDs. No all-logit gate."
+}

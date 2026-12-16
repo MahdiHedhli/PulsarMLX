@@ -75,6 +75,16 @@ impl graph::Witness for Sink {
         {
             return Err("ambiguous or missing route".into());
         }
+        #[cfg(pulsar_diagnostic)]
+        {
+            let words: Vec<_> = ids.iter().flat_map(|k| (*k as u32).to_le_bytes()).collect();
+            self.file(&format!("{l:02}.route.ids.u32"), &words)?;
+            self.floats(&format!("{l:02}.route.weights.f32"), w)?;
+            self.floats(&format!("{l:02}.route.gap.f32"), &[gap])?;
+            self.routes.push(json!(l));
+            return Ok(());
+        }
+        #[cfg(not(pulsar_diagnostic))]
         self.routes
             .push(json!({"layer":l,"ids":ids,"weights":w,"cutoff_gap":gap}));
         Ok(())
@@ -111,6 +121,62 @@ fn observe_images(policy: &Value, operation: &str, phase: &str) -> R<Value> {
     Ok(census)
 }
 
+/// Diagnostic build only. Use the same engine and witness file writer without
+/// entering a historical qualification or consuming a historical admission.
+#[cfg(pulsar_diagnostic)]
+fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
+    if args.len() != 5 {
+        return Err("expected diagnostic input, witness, weights and fresh output".into());
+    }
+    let input = args[1].to_str().ok_or("input")?.parse::<usize>().map_err(err)?;
+    if input >= 154880 { return Err("out of vocabulary".into()); }
+    let source = Path::new(&args[3]);
+    let witness = read_json(Path::new(&args[2]), 64 << 10)?;
+    let out = PathBuf::from(&args[4]);
+    let m = out.symlink_metadata().map_err(err)?;
+    if !m.is_dir() || m.uid()!=unsafe { libc::geteuid() } || m.mode()&0o077!=0
+        || out.canonicalize().map_err(err)? != out || out.read_dir().map_err(err)?.next().is_some()
+    {
+        return Err("fresh private directory required".into());
+    }
+    let mut sink = Sink { out, files: Default::default(), routes: vec![], bytes: 0 };
+    ffi::verify_abi()?;
+    let mut device = provider::Metal::open(
+        source,
+        "a2b1a6822bf21b8459952e1a0124d00b44f8008167c09f3dbf5099eb4d98deea",
+        &witness,
+    )?;
+    let start = std::time::Instant::now();
+    let result = graph::forward(&mut device, &mut sink, input).and_then(|(row, id)| {
+        if row.len()!=154880 || sink.routes.len()!=42 {
+            return Err("incomplete diagnostic".into());
+        }
+        sink.floats("logits.f32", &row)?;
+        sink.file("winner.u32", &(id as u32).to_le_bytes())?;
+        Ok(id)
+    });
+    let elapsed = start.elapsed().as_nanos() as u64;
+    let mut shutdown = false;
+    let finished = device.finish_with_closeout(result, |status| shutdown=status.is_ok());
+    let index = json!({"mode":"diagnostic", "input_id":input, "elapsed_ns":elapsed,
+        "shutdown_ok":shutdown, "complete":finished.is_ok(), "routes":sink.routes,
+        "vectors":"little-endian float32 flattened", "files":sink.files});
+    sink.file("index.json",&serde_json::to_vec(&index).map_err(err)?)?;
+    let (id, _) = finished?;
+    println!("diagnostic winner {id}");
+    Ok(())
+}
+
+#[cfg(pulsar_diagnostic)]
+pub fn run() -> R<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|x| x=="--diagnostic") {
+        return diagnostic(&args);
+    }
+    Err("diagnostic-only binary".into())
+}
+
+#[cfg(not(pulsar_diagnostic))]
 pub fn run() -> R<()> {
     let mut a: Vec<_> = std::env::args_os().skip(1).collect();
     // This opt-in selects admission bindings only; the numerical path below is shared.

@@ -112,8 +112,16 @@ fn proj(
 fn sig(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
+// MLX Metal Sigmoid<T> evaluates the positive exponential, denominator
+// and reciprocal in T. Only use this for represented BF16 operands.
+// The FP32 router, connection and output gates still use sig().
+fn sigmoid_b(x: f32) -> f32 {
+    let denom = bf(1.0 + bf(x.abs().exp()));
+    let tail = bf(denom.recip());
+    if x < 0.0 { tail } else { bf(1.0 - tail) }
+}
 fn silu_b(x: f32) -> f32 {
-    bf(x * bf(sig(x)))
+    bf(x * sigmoid_b(x))
 }
 /// Partition accumulation into lanes to avoid a 16384-term single-precision serial chain.
 /// Distinct reduction order from the independent reference is intentional.
@@ -132,7 +140,7 @@ fn dot(x: &[f32], y: &[f32]) -> f32 {
 }
 fn rms(x: &[f32], wt: &[f32]) -> Vec<f32> {
     let inv = (dot(x, x) / (x.len() as f32) + EPS).sqrt().recip();
-    x.iter().zip(wt).map(|(a, b)| bf((a * inv) * b)).collect()
+    x.iter().zip(wt).map(|(a, b)| bf(bf(a * inv) * b)).collect()
 }
 fn norm(p: &mut impl Provider, base: &str, key: &str, x: &[f32]) -> R<Vec<f32>> {
     let w = param(p, base, key, x.len())?;
@@ -406,7 +414,7 @@ fn kda(
             .collect();
         finite(&decay, "KDA decay")?;
         used_decay.extend_from_slice(&decay);
-        let beta_h = bf(sig(beta[h]));
+        let beta_h = sigmoid_b(beta[h]);
         used_beta.push(beta_h);
         let act = delta_step(
             &q[r.clone()],
@@ -845,6 +853,24 @@ mod tests {
         assert_eq!(cold(&mut p, &mut w, 1, SMALL), Err("cancelled".into()));
         assert!(!p.loads.iter().any(|(n, _)| n.ends_with(".lm_head")));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn bf16_rms_rounds_before_applying_gain() {
+    let x = 1.0 / 512.0;
+    let y = rms(&[x, -x], &[1.25, 1.25]);
+    assert_eq!(y, [0.66015625, -0.66015625]);
+    assert_eq!(bf(1.25 * x / (x * x + EPS).sqrt()), 0.65625);
+}
+
+#[cfg(test)]
+#[test]
+fn bf16_sigmoid_rounds_intermediate_arithmetic() {
+    assert_eq!(sigmoid_b(-2.0), 0.11962890625);
+    assert_eq!(sigmoid_b(0.5), 0.625);
+    assert_eq!(silu_b(0.5), 0.3125);
+    assert_ne!(sigmoid_b(0.5), bf(sig(0.5)));
 }
 
 #[cfg(test)]

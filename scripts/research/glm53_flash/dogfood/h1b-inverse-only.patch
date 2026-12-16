@@ -1,0 +1,26 @@
+--- a/crates/mlx-expert-mlp/src/full_flash/graph.rs
++++ b/crates/mlx-expert-mlp/src/full_flash/graph.rs
+@@ -130,9 +130,21 @@
+     }
+     a[0]
+ }
++// Inverse-only comparison against the original one-rounding baseline.
++// AArch64 estimate plus two Newton refinements. No GPU equivalence implied.
+ fn rms(x: &[f32], wt: &[f32]) -> Vec<f32> {
+-    let inv = (dot(x, x) / (x.len() as f32) + EPS).sqrt().recip();
+-    x.iter().zip(wt).map(|(a, b)| bf(bf(a * inv) * b)).collect()
++    use std::arch::aarch64::*;
++    let mean = dot(x, x) / (x.len() as f32) + EPS;
++    // SAFETY: Advanced SIMD is part of the Apple silicon target.
++    let inv = unsafe {
++        let a = vdup_n_f32(mean);
++        let mut y = vrsqrte_f32(a);
++        for _ in 0..2 {
++            y = vmul_f32(y, vrsqrts_f32(a, vmul_f32(y, y)));
++        }
++        vget_lane_f32::<0>(y)
++    };
++    x.iter().zip(wt).map(|(a, b)| bf((a * inv) * b)).collect()
+ }
+ fn norm(p: &mut impl Provider, base: &str, key: &str, x: &[f32]) -> R<Vec<f32>> {
+     let w = param(p, base, key, x.len())?;
