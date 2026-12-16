@@ -18,6 +18,29 @@ import time
 GIB = 1 << 30
 
 
+G2_STALL_SECONDS = 600
+
+
+def prompt_seconds(positions, seconds_per_position):
+    """All prompt forwards plus generated positions, counting the shared first logit once."""
+    import math
+    if positions < 1 or not math.isfinite(seconds_per_position) or seconds_per_position <= 0:
+        raise ValueError("invalid prompt duration inputs")
+    return max(1800., 2 * positions * seconds_per_position)
+
+
+def check_progress(now, last_progress, previous, stdout, position_count, packed):
+    """Used inside the existing census callback. Wall and memory checks remain independent."""
+    marker = (len(stdout), position_count)
+    if marker != previous:
+        last_progress = now
+    prefill = (packed and b"serving prefill start " in stdout
+               and b"prefill populated " not in stdout and not position_count)
+    if not prefill and now - last_progress >= G2_STALL_SECONDS:
+        raise RuntimeError("no forward progress for 600 seconds")
+    return last_progress, marker
+
+
 def read_vm_stat():
     def sysctl(key, flag="-n"):
         return subprocess.check_output(["/usr/sbin/sysctl", flag, key], timeout=2)

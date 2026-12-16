@@ -43,6 +43,22 @@ class Watchdog(unittest.TestCase):
             self.assertFalse((Path(d) / "status.tmp").exists())
             return rc, result
 
+    def test_prompt_wall_and_stall(self):
+        self.assertEqual(wd.prompt_seconds(88, 9.976785027666667), 1800)
+        self.assertEqual(wd.prompt_seconds(222, 10), 4440)
+        quiet = b"serving prefill start 24\n"
+        mark = (len(quiet), 0)
+        wd.check_progress(720, 0, mark, quiet, 0, True)
+        with self.assertRaises(RuntimeError):
+            wd.check_progress(600, 0, mark, quiet, 0, False)
+        done = quiet+b"prefill populated 24\n"
+        last, mark = wd.check_progress(721, 0, mark, done, 0, True)
+        self.assertEqual(last,721)
+        last, mark = wd.check_progress(732, last, mark, done, 1, True)
+        wd.check_progress(1331, last, mark, done, 1, True)
+        with self.assertRaises(RuntimeError):
+            wd.check_progress(1332, last, mark, done, 1, True)
+
     def test_pressure_only_admission(self):
         for level in [2, 4]:
             self.assertEqual(self.run_wd(sample(pressure=level))[0], 3)
