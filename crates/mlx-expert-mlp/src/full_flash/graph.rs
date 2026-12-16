@@ -294,8 +294,9 @@ fn selected(scores: &[f32], corrected: &[f32], ids: &[usize], k: usize) -> R<(Ve
             max = max.max(corrected[i]);
         }
     }
-    // Cutoff ties have no unique membership and cannot receive a qualified reference.
-    if min <= max {
+    // D-C consumes the provider's actual top-k, including its choice on an
+    // exact tie. Only the historical path requires unique membership.
+    if min < max || (min == max && !cfg!(pulsar_diagnostic)) {
         return Err(format!(
             "ambiguous or wrong route membership: {min} <= {max}"
         ));
@@ -660,7 +661,24 @@ mod tests {
         assert!((gap - 0.4).abs() < 1e-6);
         assert!(selected(&raw, &corrected, &[0, 0], 2).is_err());
         assert!(selected(&raw, &corrected, &[1, 2], 2).is_err());
-        assert!(selected(&raw, &[0.9, 0.8, 0.8, 0.1], &[0, 1], 2).is_err());
+    }
+    #[test]
+    fn tied_cutoff_keeps_the_provider_choice_only_in_diagnostics() {
+        let raw = [0.1, 0.8, 0.4, 0.2];
+        let corrected = [0.9, 0.8, 0.8, 0.1];
+        for id in [1, 2] {
+            let result = selected(&raw, &corrected, &[id, 0], 2);
+            if cfg!(pulsar_diagnostic) {
+                let (w, gap) = result.unwrap();
+                assert_eq!(gap, 0.);
+                assert_eq!(w[0], raw[id] / (raw[id] + raw[0]) * 2.5);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        assert!(selected(&raw, &corrected, &[1, 2], 2).is_err());
+        assert!(selected(&raw, &corrected, &[0, 3], 2).is_err());
+        assert!(selected(&raw, &corrected, &[0, 0], 2).is_err());
     }
     #[test]
     fn nonzero_prior_state_discriminates_forget_axis_and_value_major_order() {

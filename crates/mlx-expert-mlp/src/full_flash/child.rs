@@ -89,13 +89,17 @@ impl graph::Witness for Sink {
             || ids.len() != 8
             || w.len() != 8
             || !gap.is_finite()
-            || gap <= 0.
+            || gap < 0.
+            || (gap == 0. && !cfg!(pulsar_diagnostic))
         {
             return Err("ambiguous or missing route".into());
         }
         #[cfg(pulsar_diagnostic)]
         {
             if self.compact {
+                if gap == 0. {
+                    self.floats(&format!("{l:02}.route.gap.f32"), &[gap])?;
+                }
                 self.routes.push(json!(ids));
                 return Ok(());
             }
