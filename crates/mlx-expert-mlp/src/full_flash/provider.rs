@@ -67,7 +67,88 @@ fn decode(dtype: &str, bytes: &[u8]) -> R<Vec<f32>> {
     }
     Ok(v)
 }
+// A sequence owns this cache from its first token through final closeout.
+// Keys never cross a model or process. Retain original per-descriptor reads.
+#[cfg(pulsar_diagnostic)]
+#[derive(Default)]
+pub struct RowCache {
+    blocks: std::collections::HashMap<(String, Option<usize>, usize), (u64, [Vec<u8>; 3])>,
+    bytes: usize,
+    clock: u64,
+    pub times: [u64; 4],
+}
+#[cfg(pulsar_diagnostic)]
+impl RowCache {
+    fn project(
+        &mut self,
+        source: &FlashRows,
+        ctx: &NativeContext,
+        m: &Matrix,
+        path: &str,
+        group: Option<usize>,
+        x: &[f32],
+    ) -> R<Vec<f32>> {
+        const SIZE: usize = 4096;
+        let mut result = Vec::with_capacity(m.rows);
+        for row in (0..m.rows).step_by(SIZE) {
+            let key = (path.to_owned(), group, row);
+            let n = (m.rows - row).min(SIZE);
+            self.clock += 1;
+            let begin = std::time::Instant::now();
+            if !self.blocks.contains_key(&key) {
+                let weight_len = n * m.cols * m.bits as usize / 8;
+                let coeff_len = n * (m.cols / 64) * 2;
+                let need = weight_len + 2 * coeff_len;
+                while self.bytes + need > (32usize << 30) {
+                    let oldest = self
+                        .blocks
+                        .iter()
+                        .min_by_key(|(_, b)| b.0)
+                        .map(|(k, _)| k.clone())
+                        .ok_or("cache block too large")?;
+                    let (_, evicted) = self.blocks.remove(&oldest).unwrap();
+                    self.bytes -= evicted.iter().map(Vec::len).sum::<usize>();
+                }
+                let mut blocks = [
+                    Vec::with_capacity(weight_len),
+                    Vec::with_capacity(coeff_len),
+                    Vec::with_capacity(coeff_len),
+                ];
+                for off in (0..n).step_by(MAX_ROWS) {
+                    let tile = source
+                        .tile(m, row + off, (n - off).min(MAX_ROWS))
+                        .map_err(err)?;
+                    for (dst, src) in blocks.iter_mut().zip(tile) {
+                        dst.extend_from_slice(&src);
+                    }
+                }
+                if blocks.iter().map(Vec::len).sum::<usize>() != need {
+                    return Err("block geometry".into());
+                }
+                self.blocks.insert(key.clone(), (self.clock, blocks));
+                self.bytes += need;
+            }
+            let (stamp, [pw, sc, bi]) = self.blocks.get_mut(&key).unwrap();
+            *stamp = self.clock;
+            self.times[0] += begin.elapsed().as_nanos() as u64;
+            let compute = std::time::Instant::now();
+            result.extend(copied_tile(ctx, m.cols, m.bits, n, pw, sc, bi, Some(x))?);
+            let i = if m.bits == 4 {
+                1
+            } else if group.is_some() {
+                2
+            } else {
+                3
+            };
+            self.times[i] += compute.elapsed().as_nanos() as u64;
+        }
+        Ok(result)
+    }
+}
+
 pub struct Metal {
+    #[cfg(pulsar_diagnostic)]
+    pub rows: Option<RowCache>,
     src: FlashRows,
     ctx: NativeContext,
 }
@@ -83,7 +164,12 @@ impl Metal {
         if unsafe { studio017_limits() } != 0 {
             return Err("allocator limits refused".into());
         }
-        Ok(Self { src, ctx })
+        Ok(Self {
+            src,
+            ctx,
+            #[cfg(pulsar_diagnostic)]
+            rows: None,
+        })
     }
     fn run_tile(&self, m: &Matrix, row: usize, n: usize, x: Option<&[f32]>) -> R<Vec<f32>> {
         let [pw, sc, bi] = self.src.tile(m, row, n).map_err(err)?;
@@ -275,6 +361,10 @@ impl Provider for Metal {
         if x.len() != m.cols || (m.bits == 4) != path.contains(".switch_mlp.") {
             return Err("packed width/recipe".into());
         }
+        #[cfg(pulsar_diagnostic)]
+        if let Some(cache) = self.rows.as_mut() {
+            return cache.project(&self.src, &self.ctx, &m, path, g, x);
+        }
         let mut out = Vec::with_capacity(m.rows);
         for row in (0..m.rows).step_by(MAX_ROWS) {
             out.extend(self.run_tile(&m, row, MAX_ROWS.min(m.rows - row), Some(x))?)
@@ -330,7 +420,11 @@ pub(crate) fn copied_tile(
 ) -> R<Vec<f32>> {
     if !matches!(bits, 4 | 8)
         || n == 0
-        || n > MAX_ROWS
+        || n > if cfg!(pulsar_diagnostic) {
+            4096
+        } else {
+            MAX_ROWS
+        }
         || cols == 0
         || cols > 24576
         || cols % 64 != 0

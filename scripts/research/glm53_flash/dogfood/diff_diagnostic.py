@@ -80,6 +80,8 @@ def main(rust, packed, dest):
         for tag in tags + ["state.offset","attention.output","mhc.ffn"]:
             compare(layer+tag)
         if i >= 3:
+            if layer+"moe.input" in p["files"]:
+                compare(layer+"moe.input")
             for tag in ("moe.corrected","route.ids","route.weights","route.gap","moe.routed","moe.shared"):
                 compare(layer+tag)
         for tag in ("ffn.output","layer.streams"):

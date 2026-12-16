@@ -49,13 +49,18 @@ void studio017_affine4_release_quiesced(void *payload, event_fn event) {
     free(payload);
 }
 
+#ifdef PULSAR_DIAGNOSTIC
+#define ROW_LIMIT 4096
+#else
+#define ROW_LIMIT 64
+#endif
 int studio017_affine4_checked_v2(const uint16_t *x, const void *words, const void *scales,
                               const void *biases, int cols, int rows, uint16_t *dst,
                               mlx_stream s, event_fn event, void *events, void **retained) {
     if (!retained) return 1;
     *retained = NULL;
     if (!event || !x || !words || !scales || !biases || !dst || !s.ctx ||
-        cols < 64 || cols > 4096 || cols % 64 || rows < 1 || rows > 64) return 1;
+        cols < 64 || cols > 4096 || cols % 64 || rows < 1 || rows > ROW_LIMIT) return 1;
     mlx_device d = {0};
     mlx_device_type type = MLX_CPU;
     mlx_array args[4] = {{0}}, val = {0}, bits = {0};

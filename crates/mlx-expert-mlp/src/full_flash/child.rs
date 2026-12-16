@@ -24,6 +24,10 @@ fn read_json(p: &Path, limit: u64) -> R<Value> {
     serde_json::from_slice(&fs::read(p).map_err(err)?).map_err(err)
 }
 struct Sink {
+    #[cfg(pulsar_diagnostic)]
+    compact: bool,
+    #[cfg(pulsar_diagnostic)]
+    capture_state: bool,
     out: PathBuf,
     files: serde_json::Map<String, Value>,
     routes: Vec<Value>,
@@ -64,6 +68,20 @@ impl Sink {
 }
 impl graph::Witness for Sink {
     fn vector(&mut self, l: usize, n: &str, x: &[f32]) -> R<()> {
+        #[cfg(pulsar_diagnostic)]
+        if self.compact
+            && !(self.capture_state
+                && matches!(
+                    n,
+                    "kda.conv_state"
+                        | "kda.recurrent_state"
+                        | "mla.latent"
+                        | "mla.indexer"
+                        | "state.offset"
+                ))
+        {
+            return Ok(());
+        }
         self.floats(&format!("{l:02}.{n}.f32"), x)
     }
     fn route(&mut self, l: usize, ids: &[usize], w: &[f32], gap: f32) -> R<()> {
@@ -77,6 +95,10 @@ impl graph::Witness for Sink {
         }
         #[cfg(pulsar_diagnostic)]
         {
+            if self.compact {
+                self.routes.push(json!(ids));
+                return Ok(());
+            }
             let words: Vec<_> = ids.iter().flat_map(|k| (*k as u32).to_le_bytes()).collect();
             self.file(&format!("{l:02}.route.ids.u32"), &words)?;
             self.floats(&format!("{l:02}.route.weights.f32"), w)?;
@@ -128,49 +150,141 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
     if args.len() != 5 {
         return Err("expected diagnostic input, witness, weights and fresh output".into());
     }
-    let input = args[1].to_str().ok_or("input")?.parse::<usize>().map_err(err)?;
-    if input >= 154880 { return Err("out of vocabulary".into()); }
+    let sequence = args[0] != "--diagnostic";
+    let cold_set = args[0] == "--regression";
+    let greedy = args[0] == "--greedy";
+    let teacher = args[0] == "--teacher";
+    let compact = cold_set || greedy || teacher;
+    let mut limit = 0;
+    let mut capture_state = false;
+    let mut tokens: Vec<usize> = if greedy || teacher {
+        let plan = read_json(Path::new(&args[1]), 64 << 10)?;
+        limit = serde_json::from_value(plan["count"].clone()).map_err(err)?;
+        capture_state = plan["state"].as_bool().ok_or("state")?;
+        let mut prompt: Vec<usize> = serde_json::from_value(plan["prompt"].clone()).map_err(err)?;
+        if prompt.is_empty() || !matches!(limit, 32 | 64) || prompt.len() + limit > 2048 {
+            return Err("invalid prompt or limit".into());
+        }
+        if teacher {
+            let forced: Vec<usize> = serde_json::from_value(plan["forced"].clone()).map_err(err)?;
+            if forced.len() >= limit || forced.iter().any(|x| matches!(x, 154820 | 154827 | 154829))
+            {
+                return Err("invalid teacher prefix".into());
+            }
+            prompt.extend(forced);
+        } else if plan.get("forced").is_some() {
+            return Err("unexpected teacher tokens".into());
+        }
+        prompt
+    } else if sequence {
+        serde_json::from_value(read_json(Path::new(&args[1]), 64 << 10)?).map_err(err)?
+    } else {
+        vec![args[1]
+            .to_str()
+            .ok_or("input")?
+            .parse::<usize>()
+            .map_err(err)?]
+    };
+    if tokens.is_empty() || tokens.len() > 2048 || tokens.iter().any(|t| *t >= 154880) {
+        return Err("invalid text sequence".into());
+    }
     let source = Path::new(&args[3]);
     let witness = read_json(Path::new(&args[2]), 64 << 10)?;
     let out = PathBuf::from(&args[4]);
     let m = out.symlink_metadata().map_err(err)?;
-    if !m.is_dir() || m.uid()!=unsafe { libc::geteuid() } || m.mode()&0o077!=0
-        || out.canonicalize().map_err(err)? != out || out.read_dir().map_err(err)?.next().is_some()
+    if !m.is_dir()
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & 0o077 != 0
+        || out.canonicalize().map_err(err)? != out
+        || out.read_dir().map_err(err)?.next().is_some()
     {
         return Err("fresh private directory required".into());
     }
-    let mut sink = Sink { out, files: Default::default(), routes: vec![], bytes: 0 };
-    ffi::verify_abi()?;
-    let mut device = provider::Metal::open(
-        source,
-        "a2b1a6822bf21b8459952e1a0124d00b44f8008167c09f3dbf5099eb4d98deea",
-        &witness,
-    )?;
-    let start = std::time::Instant::now();
-    let result = graph::forward(&mut device, &mut sink, input).and_then(|(row, id)| {
-        if row.len()!=154880 || sink.routes.len()!=42 {
-            return Err("incomplete diagnostic".into());
+    let mut state = graph::DecodeState::default();
+    let mut cache = sequence.then(provider::RowCache::default);
+    let prompt_length = tokens.len();
+    let mut position = 0;
+    while position < tokens.len() {
+        if cold_set {
+            state = graph::DecodeState::default();
         }
-        sink.floats("logits.f32", &row)?;
-        sink.file("winner.u32", &(id as u32).to_le_bytes())?;
-        Ok(id)
-    });
-    let elapsed = start.elapsed().as_nanos() as u64;
-    let mut shutdown = false;
-    let finished = device.finish_with_closeout(result, |status| shutdown=status.is_ok());
-    let index = json!({"mode":"diagnostic", "input_id":input, "elapsed_ns":elapsed,
+        let input = tokens[position];
+        let dest = if sequence {
+            let dir = out.join(format!("p{position:04}"));
+            fs::create_dir(&dir).map_err(err)?;
+            dir
+        } else {
+            out.clone()
+        };
+        let mut sink = Sink {
+            compact,
+            capture_state,
+            out: dest,
+            files: Default::default(),
+            routes: vec![],
+            bytes: 0,
+        };
+        ffi::verify_abi()?;
+        let mut device = provider::Metal::open(
+            source,
+            "a2b1a6822bf21b8459952e1a0124d00b44f8008167c09f3dbf5099eb4d98deea",
+            &witness,
+        )?;
+        let start = std::time::Instant::now();
+        device.rows = cache.take();
+        let result =
+            graph::decode(&mut device, &mut sink, input, &mut state).and_then(|(row, id)| {
+                if row.len() != 154880 || sink.routes.len() != 42 {
+                    return Err("incomplete diagnostic".into());
+                }
+                sink.floats("logits.f32", &row)?;
+                sink.file("winner.u32", &(id as u32).to_le_bytes())?;
+                Ok(id)
+            });
+        let elapsed = start.elapsed().as_nanos() as u64;
+        cache = device.rows.take();
+        if let Some(c) = cache.as_mut() {
+            println!("row times ns [load, experts, heads, dense] {:?}", c.times);
+            c.times = [0; 4];
+        }
+        let mut shutdown = false;
+        let finished = device.finish_with_closeout(result, |status| shutdown = status.is_ok());
+        let index = json!({"mode":"diagnostic", "position":position, "input_id":input, "elapsed_ns":elapsed,
         "shutdown_ok":shutdown, "complete":finished.is_ok(), "routes":sink.routes,
         "vectors":"little-endian float32 flattened", "files":sink.files});
-    sink.file("index.json",&serde_json::to_vec(&index).map_err(err)?)?;
-    let (id, _) = finished?;
-    println!("diagnostic winner {id}");
+        sink.file("index.json", &serde_json::to_vec(&index).map_err(err)?)?;
+        let (id, _) = finished?;
+        println!("position {position} diagnostic winner {id} ns {elapsed}");
+        position += 1;
+        if greedy && position == tokens.len() {
+            let stop = match id {
+                154820 | 154827 | 154829 => "terminal",
+                _ if position + 1 == prompt_length + limit => "length",
+                _ => {
+                    tokens.push(id);
+                    continue;
+                }
+            };
+            sink.file(
+                "stop.json",
+                &serde_json::to_vec(&json!({"reason":stop,"positions":position+1-prompt_length}))
+                    .map_err(err)?,
+            )?;
+        }
+    }
     Ok(())
 }
 
 #[cfg(pulsar_diagnostic)]
 pub fn run() -> R<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.first().is_some_and(|x| x=="--diagnostic") {
+    if args.first().is_some_and(|x| {
+        x == "--diagnostic"
+            || x == "--decode"
+            || x == "--regression"
+            || x == "--teacher"
+            || x == "--greedy"
+    }) {
         return diagnostic(&args);
     }
     Err("diagnostic-only binary".into())
@@ -181,7 +295,9 @@ pub fn run() -> R<()> {
     let mut a: Vec<_> = std::env::args_os().skip(1).collect();
     // This opt-in selects admission bindings only; the numerical path below is shared.
     let studio019 = a.first().is_some_and(|arg| arg == "--studio019-route-b");
-    let studio020 = a.first().is_some_and(|arg| arg == "--studio020-stream-reuse");
+    let studio020 = a
+        .first()
+        .is_some_and(|arg| arg == "--studio020-stream-reuse");
     if studio019 {
         a.remove(0);
     } else if studio020 {
@@ -246,20 +362,25 @@ pub fn run() -> R<()> {
     let cap_doc = read_json(&cap, 64 << 10)?;
     let py = &cap_doc["python_gate"];
     let parent = cap.parent().ok_or("missing cap parent")?;
-    let interpreter = Path::new("/opt/homebrew/bin/python3").canonicalize().map_err(err)?;
-    if interpreter != Path::new(field(py,"interpreter")?) {
+    let interpreter = Path::new("/opt/homebrew/bin/python3")
+        .canonicalize()
+        .map_err(err)?;
+    if interpreter != Path::new(field(py, "interpreter")?) {
         return Err("pinned physical interpreter mismatch".into());
     }
     let v = Command::new(interpreter)
         .env_remove("DYLD_LIBRARY_PATH")
-        .args(["-I","-B","-S","-X"])
-        .arg(format!("pycache_prefix={}",parent.join("cache-helper").display()))
+        .args(["-I", "-B", "-S", "-X"])
+        .arg(format!(
+            "pycache_prefix={}",
+            parent.join("cache-helper").display()
+        ))
         .arg(&gate)
         .arg("helper")
-        .arg(field(py,"policy")?)
-        .arg(field(py,"sha256")?)
+        .arg(field(py, "policy")?)
+        .arg(field(py, "sha256")?)
         .arg(parent.join("python-helper.json"))
-        .arg(field(&cap_doc,"operation")?)
+        .arg(field(&cap_doc, "operation")?)
         .arg(&cap)
         .output()
         .map_err(err)?;

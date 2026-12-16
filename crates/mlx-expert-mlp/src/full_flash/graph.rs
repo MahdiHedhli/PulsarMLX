@@ -1,5 +1,5 @@
-//! Fixed GLM-5.3-Flash mixed-4/8 text-only graph. One real input ID, cold position zero.
-//! No reference, expected ID/logits, route override, persistent decoder, or sampling input.
+//! Fixed GLM-5.3-Flash mixed-4/8 text-only graph. Token-at-a-time short-context decode.
+//! No reference, expected ID/logits, route override, or sampling input.
 //! Backend tensors use f32 buffers to carry represented bf16/F32 checkpoint values on the host.
 //! Packed matmuls, the router projection and original argpartition are provider operations.
 pub type R<T> = Result<T, String>;
@@ -118,7 +118,11 @@ fn sig(x: f32) -> f32 {
 fn sigmoid_b(x: f32) -> f32 {
     let denom = bf(1.0 + bf(x.abs().exp()));
     let tail = bf(denom.recip());
-    if x < 0.0 { tail } else { bf(1.0 - tail) }
+    if x < 0.0 {
+        tail
+    } else {
+        bf(1.0 - tail)
+    }
 }
 fn silu_b(x: f32) -> f32 {
     bf(x * sigmoid_b(x))
@@ -236,6 +240,7 @@ fn witness_mix(w: &mut impl Witness, i: usize, n: &str, m: &Mix) -> R<()> {
     }
     w.vector(i, n, &c)
 }
+#[cfg(test)]
 fn append_cold(row: &[f32], width: usize, keep: usize) -> R<(Vec<f32>, usize)> {
     if width == 0 || keep == 0 || row.len() != width {
         return Err("bad cold cache append".into());
@@ -312,6 +317,8 @@ fn moe(
     x: &[f32],
     s: Shape,
 ) -> R<Vec<f32>> {
+    #[cfg(pulsar_diagnostic)]
+    w.vector(i, "moe.input", x)?;
     let lg = proj(p, b, "gate", None, x, s.experts)?;
     let bias = param(p, b, "gate.e_score_correction_bias", s.experts)?;
     let scores: Vec<_> = lg.into_iter().map(sig).collect();
@@ -361,12 +368,29 @@ fn delta_step(
     }
     y
 }
+#[derive(Default)]
+struct LayerCache {
+    offset: usize,
+    conv: Vec<f32>,
+    state: Vec<f32>,
+    latent: Vec<f32>,
+    indexer: Vec<f32>,
+}
+
+#[derive(Default)]
+pub struct DecodeState {
+    layers: Vec<LayerCache>,
+    position: usize,
+    failed: bool,
+}
+
 fn kda(
     p: &mut impl Provider,
     w: &mut impl Witness,
     i: usize,
     b: &str,
     x: &[f32],
+    cache: &mut LayerCache,
     s: Shape,
 ) -> R<Vec<f32>> {
     let hd = s.kda_d;
@@ -383,20 +407,37 @@ fn kda(
     let decay_log = param(p, b, "forget_gate.A_log", s.kda_h)?;
     let dt = param(p, b, "forget_gate.dt_bias", qn)?;
     let cw = param(p, b, "conv1d.weight", 3 * qn * 4)?;
-    // Three empty convolution slots before appending mixed; retention keeps two
-    // empty slots and the current pre-convolution q,k,v. Original tensor [3Q,4,1].
-    let (conv, offset) = append_cold(&mixed, 3 * qn, 3)?;
-    w.vector(i, "kda.conv_state", &conv)?;
+    let width = 3 * qn;
+    if cache.offset == 0 {
+        cache.conv.resize(3 * width, 0.);
+        cache.state.resize(s.kda_h * hd * hd, 0.);
+    }
     let conv_out: Vec<_> = mixed
         .iter()
         .enumerate()
-        .map(|(j, v)| silu_b(bf(v * cw[j * 4 + 3])))
+        .map(|(j, &v)| {
+            let w = &cw[4 * j..4 * j + 4];
+            let sum = if cache.offset == 0 {
+                v * w[3]
+            } else {
+                let mut acc = 0.0;
+                for t in 0..3 {
+                    acc = cache.conv[t * width + j].mul_add(w[t], acc);
+                }
+                v.mul_add(w[3], acc)
+            };
+            silu_b(bf(sum))
+        })
         .collect();
+    cache.conv.copy_within(width.., 0);
+    cache.conv[2 * width..].copy_from_slice(&mixed);
+    cache.offset += 1;
+    w.vector(i, "kda.conv_state", &cache.conv)?;
     let mut q = conv_out[..qn].to_vec();
     let mut k = conv_out[qn..2 * qn].to_vec();
     let v = &conv_out[2 * qn..];
     let wo = param(p, b, "o_norm.weight", hd)?;
-    let mut state = vec![0.; s.kda_h * hd * hd];
+    let state = &mut cache.state;
     let mut out = Vec::with_capacity(qn);
     let mut used_beta = Vec::with_capacity(s.kda_h);
     let mut used_decay = Vec::with_capacity(qn);
@@ -429,15 +470,15 @@ fn kda(
             out.push(bf((a * inv * wo[j]) * sig(gate[h * hd + j])));
         }
     }
-    finite(&state, "KDA state")?;
-    w.vector(i, "kda.recurrent_state", &state)?;
+    finite(state, "KDA state")?;
+    w.vector(i, "kda.recurrent_state", state)?;
     let mut qkvb = Vec::with_capacity(3 * qn + s.kda_h);
     for data in [q.as_slice(), k.as_slice(), v, &used_beta] {
         qkvb.extend_from_slice(data);
     }
     w.vector(i, "kda.qkv_beta", &qkvb)?;
     w.vector(i, "kda.decay", &used_decay)?;
-    w.vector(i, "state.offset", &[offset as f32])?;
+    w.vector(i, "state.offset", &[cache.offset as f32])?;
     proj(p, b, "o_proj", None, &out, s.d)
 }
 fn mla(
@@ -446,6 +487,7 @@ fn mla(
     i: usize,
     b: &str,
     x: &[f32],
+    cache: &mut LayerCache,
     s: Shape,
 ) -> R<Vec<f32>> {
     let qa = proj(p, b, "q_a_proj", None, x, s.qrank)?;
@@ -454,8 +496,8 @@ fn mla(
     let kv = proj(p, b, "kv_a_proj_with_mqa", None, x, s.latent)?;
     let kv = norm(p, b, "kv_a_layernorm.weight", &kv)?;
     // Latent K and V are the same finite vector; record one canonical image.
-    let (kv, lp) = append_cold(&kv, s.latent, 1)?;
-    w.vector(i, "mla.latent", &kv)?;
+    cache.latent.extend_from_slice(&kv);
+    w.vector(i, "mla.latent", &cache.latent)?;
     let ix = format!("{b}.indexer");
     let _iq = proj(p, &ix, "wq_b", None, &qr, s.index_h * s.index_d)?;
     let kw = proj(p, &ix, "wk", None, x, s.index_d)?;
@@ -466,23 +508,41 @@ fn mla(
     indexer.extend(cg.chunks_exact(s.d).map(|row| bf(dot(row, x))));
     indexer.push(1.);
     finite(&indexer, "indexer cache")?;
-    let (indexer, ip) = append_cold(&indexer, 2 * s.index_d + 1, 1)?;
-    if lp != ip {
+    cache.indexer.extend_from_slice(&indexer);
+    cache.offset += 1;
+    if cache.latent.len() != cache.offset * s.latent
+        || cache.indexer.len() != cache.offset * (2 * s.index_d + 1)
+    {
         return Err("latent/indexer cache position".into());
     }
-    w.vector(i, "mla.indexer", &indexer)?;
-    w.vector(i, "state.offset", &[ip as f32])?;
-    // T=1 <= index_topk(2048) after the indexer cache append: canonical source bypasses pools.
-    // L=1 uses embed_q(q), q·latent / sqrt(d), latent values, per-head unembed.
-    // For a finite singleton score, stable softmax = exp(score-score)/exp(score-score) = 1.
+    w.vector(i, "mla.indexer", &cache.indexer)?;
+    w.vector(i, "state.offset", &[cache.offset as f32])?;
+    // Short-context index bypass. Query length one uses the latent as K and V.
     let mut out = Vec::with_capacity(s.sparse_h * s.sparse_d);
     for (h, q) in allq.chunks_exact(s.sparse_d).enumerate() {
         let qh = proj(p, b, "embed_q", Some(h), q, s.latent)?;
-        let logit = dot(&qh, &kv) / (s.sparse_d as f32).sqrt();
-        if !logit.is_finite() {
-            return Err("nonfinite singleton MLA score".into());
+        let mut scores: Vec<_> = cache
+            .latent
+            .chunks_exact(s.latent)
+            .map(|key| dot(&qh, key) / (s.sparse_d as f32).sqrt())
+            .collect();
+        finite(&scores, "MLA scores")?;
+        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for z in &mut scores {
+            *z = (*z - max).exp();
         }
-        out.extend(proj(p, b, "unembed_out", Some(h), &kv, s.sparse_d)?);
+        let denom: f32 = scores.iter().sum();
+        let mut value = vec![0.; s.latent];
+        for (v, weight) in cache.latent.chunks_exact(s.latent).zip(scores) {
+            for (acc, &lane) in value.iter_mut().zip(v) {
+                *acc = lane.mul_add(weight, *acc);
+            }
+        }
+        for z in &mut value {
+            *z = bf(*z / denom);
+        }
+        let v = if cache.offset == 1 { &kv } else { &value };
+        out.extend(proj(p, b, "unembed_out", Some(h), v, s.sparse_d)?);
     }
     proj(p, b, "o_proj", None, &out, s.d)
 }
@@ -499,6 +559,33 @@ fn cold(
     token: usize,
     s: Shape,
 ) -> R<(Vec<f32>, usize)> {
+    advance(p, w, token, s, &mut DecodeState::default())
+}
+pub fn decode(
+    p: &mut impl Provider,
+    w: &mut impl Witness,
+    token: usize,
+    state: &mut DecodeState,
+) -> R<(Vec<f32>, usize)> {
+    advance(p, w, token, FLASH, state)
+}
+fn advance(
+    p: &mut impl Provider,
+    w: &mut impl Witness,
+    token: usize,
+    s: Shape,
+    state: &mut DecodeState,
+) -> R<(Vec<f32>, usize)> {
+    if state.failed || state.position >= 2048 {
+        return Err("invalid decode state or outside short-context bypass".into());
+    }
+    state.failed = true;
+    if state.position == 0 {
+        state.layers.resize_with(s.layers, LayerCache::default);
+    }
+    if state.layers.len() != s.layers || state.layers.iter().any(|c| c.offset != state.position) {
+        return Err("inconsistent layer offsets".into());
+    }
     if token >= s.vocab {
         return Err("input outside text vocabulary".into());
     }
@@ -520,9 +607,9 @@ fn cold(
         witness_mix(w, i, "mhc.attn", &a)?;
         let y = norm(p, &root, "input_layernorm.weight", &a.collapsed)?;
         let branch = if i % 4 == 3 {
-            mla(p, w, i, &att, &y, s)?
+            mla(p, w, i, &att, &y, &mut state.layers[i], s)?
         } else {
-            kda(p, w, i, &att, &y, s)?
+            kda(p, w, i, &att, &y, &mut state.layers[i], s)?
         };
         w.vector(i, "attention.output", &branch)?;
         x = expand(&x, &branch, &a)?;
@@ -545,6 +632,8 @@ fn cold(
     w.vector(s.layers, "final.norm", &n)?;
     let logits = proj(p, "language_model", "lm_head", None, &n, s.vocab)?;
     let winner = greedy(&logits)?;
+    state.position += 1;
+    state.failed = false;
     Ok((logits, winner))
 }
 fn greedy(logits: &[f32]) -> R<usize> {
@@ -789,6 +878,39 @@ mod tests {
             self.routes.push((i, ids.to_vec()));
             Ok(())
         }
+    }
+    #[test]
+    fn carry_and_failed_step_are_not_cold_resets() {
+        let mut p = Tiny::default();
+        let mut state = DecodeState::default();
+        let mut one = Audit::default();
+        advance(&mut p, &mut one, 1, SMALL, &mut state).unwrap();
+        for pos in 2..=5 {
+            let mut next = Audit::default();
+            advance(&mut p, &mut next, 1, SMALL, &mut state).unwrap();
+            for i in 0..5 {
+                let obs = |s: &str| &next.obs[&(i, s.into())];
+                assert_eq!(obs("state.offset"), &[pos as f32]);
+                if i == 3 {
+                    for (name, width) in [("mla.latent", 2), ("mla.indexer", 5)] {
+                        assert_eq!(obs(name).len(), pos * width);
+                        assert_eq!(&obs(name)[..(pos - 1) * width], &one.obs[&(i, name.into())]);
+                    }
+                } else {
+                    assert_eq!(
+                        &obs("kda.conv_state")[..24],
+                        &one.obs[&(i, "kda.conv_state".into())][12..]
+                    );
+                }
+            }
+            one = next;
+        }
+        let mut stop = Audit {
+            stop: true,
+            ..Default::default()
+        };
+        assert!(advance(&mut p, &mut stop, 1, SMALL, &mut state).is_err());
+        assert!(advance(&mut p, &mut Audit::default(), 1, SMALL, &mut state).is_err());
     }
     #[test]
     fn complete_tiny_cold_graph_has_all_states_routes_and_untied_logits() {
