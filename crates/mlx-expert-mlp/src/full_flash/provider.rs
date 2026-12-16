@@ -87,9 +87,15 @@ impl RowCache {
         path: &str,
         group: Option<usize>,
         x: &[f32],
+        transpose: bool,
     ) -> R<Vec<f32>> {
         const SIZE: usize = 4096;
-        let mut result = Vec::with_capacity(m.rows);
+        // A non-transposed K projection reduces all rows of one head.
+        // Splitting along that axis would require another reduction.
+        if !transpose && (m.rows > SIZE || m.bits != 8 || x.len() != m.rows) {
+            return Err("invalid prefill K projection".into());
+        }
+        let mut result = Vec::with_capacity(if transpose { m.rows } else { m.cols });
         for row in (0..m.rows).step_by(SIZE) {
             let key = (path.to_owned(), group, row);
             let n = (m.rows - row).min(SIZE);
@@ -132,7 +138,17 @@ impl RowCache {
             *stamp = self.clock;
             self.times[0] += begin.elapsed().as_nanos() as u64;
             let compute = std::time::Instant::now();
-            result.extend(copied_tile(ctx, m.cols, m.bits, n, pw, sc, bi, Some(x))?);
+            result.extend(oriented_tile(
+                ctx,
+                m.cols,
+                m.bits,
+                n,
+                pw,
+                sc,
+                bi,
+                Some(x),
+                transpose,
+            )?);
             let i = if m.bits == 4 {
                 1
             } else if group.is_some() {
@@ -363,7 +379,7 @@ impl Provider for Metal {
         }
         #[cfg(pulsar_diagnostic)]
         if let Some(cache) = self.rows.as_mut() {
-            return cache.project(&self.src, &self.ctx, &m, path, g, x);
+            return cache.project(&self.src, &self.ctx, &m, path, g, x, true);
         }
         let mut out = Vec::with_capacity(m.rows);
         for row in (0..m.rows).step_by(MAX_ROWS) {
@@ -381,6 +397,23 @@ impl Provider for Metal {
             return Err("embedding geometry".into());
         }
         self.run_tile(&m, t, 1, None)
+    }
+    #[cfg(pulsar_diagnostic)]
+    fn prefill_key(&mut self, base: &str, h: usize, kv: &[f32]) -> R<Vec<f32>> {
+        let path = format!("{base}.embed_q");
+        let m = self.src.matrix(&path, Some(h)).map_err(err)?;
+        if (m.rows, m.cols, m.bits) != (512, 256, 8) {
+            return Err("unexpected prefill K geometry".into());
+        }
+        self.rows.as_mut().ok_or("missing prefill cache")?.project(
+            &self.src,
+            &self.ctx,
+            &m,
+            &path,
+            Some(h),
+            kv,
+            false,
+        )
     }
     fn partition(&mut self, c: &[f32], k: usize) -> R<Vec<usize>> {
         if c.len() != 288 || k != 8 || c.iter().any(|x| !x.is_finite()) {
@@ -418,6 +451,20 @@ pub(crate) fn copied_tile(
     bi: &[u8],
     x: Option<&[f32]>,
 ) -> R<Vec<f32>> {
+    oriented_tile(ctx, cols, bits, n, pw, sc, bi, x, true)
+}
+
+fn oriented_tile(
+    ctx: &NativeContext,
+    cols: usize,
+    bits: u32,
+    n: usize,
+    pw: &[u8],
+    sc: &[u8],
+    bi: &[u8],
+    x: Option<&[f32]>,
+    transpose: bool,
+) -> R<Vec<f32>> {
     if !matches!(bits, 4 | 8)
         || n == 0
         || n > if cfg!(pulsar_diagnostic) {
@@ -431,7 +478,8 @@ pub(crate) fn copied_tile(
         || pw.len() != n * cols * bits as usize / 8
         || sc.len() != n * cols / 64 * 2
         || bi.len() != sc.len()
-        || x.is_some_and(|v| v.len() != cols)
+        || (!transpose && (bits != 8 || x.is_none()))
+        || x.is_some_and(|v| v.len() != if transpose { cols } else { n })
     {
         return Err("invalid copied tile shape".into());
     }
@@ -500,14 +548,18 @@ pub(crate) fn copied_tile(
             }
             raw.extend_from_slice(&((t.to_bits() >> 16) as u16).to_le_bytes());
         }
-        let v = ctx.import(Dtype::BF16, &[1, cols], &raw).map_err(err)?;
-        ctx.quantized_matmul(&v, &w, &scale, &bias, true, 64, bits)
+        let v = ctx.import(Dtype::BF16, &[1, x.len()], &raw).map_err(err)?;
+        ctx.quantized_matmul(&v, &w, &scale, &bias, transpose, 64, bits)
             .map_err(err)?
     } else {
         ctx.dequantize(&w, &scale, &bias, 64, bits).map_err(err)?
     };
     let out = z.evaluate().map_err(err)?.host_copy().map_err(err)?;
-    let shape = if x.is_some() { [1, n] } else { [n, cols] };
+    let shape = if x.is_some() {
+        [1, if transpose { n } else { cols }]
+    } else {
+        [n, cols]
+    };
     if out.shape != shape || out.dtype != Dtype::BF16 {
         return Err("native result shape/dtype".into());
     }

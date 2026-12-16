@@ -161,6 +161,7 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
     let compact = cold_set || greedy || teacher;
     let mut limit = 0;
     let mut capture_state = false;
+    let mut prefill = 0;
     let mut tokens: Vec<usize> = if greedy || teacher {
         let plan = read_json(Path::new(&args[1]), 64 << 10)?;
         limit = serde_json::from_value(plan["count"].clone()).map_err(err)?;
@@ -169,6 +170,9 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
         if prompt.is_empty() || !matches!(limit, 32 | 64) || prompt.len() + limit > 2048 {
             return Err("invalid prompt or limit".into());
         }
+        // Only the original prompt contributes to the serving prefill.
+        // Forced answers are ordinary one-position decode inputs.
+        prefill = prompt.len() - 1;
         if teacher {
             let forced: Vec<usize> = serde_json::from_value(plan["forced"].clone()).map_err(err)?;
             if forced.len() >= limit || forced.iter().any(|x| matches!(x, 154820 | 154827 | 154829))
@@ -204,7 +208,7 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
     {
         return Err("fresh private directory required".into());
     }
-    let mut state = graph::DecodeState::default();
+    let mut state = graph::DecodeState::serving(prefill);
     let mut cache = sequence.then(provider::RowCache::default);
     let prompt_length = tokens.len();
     let mut position = 0;

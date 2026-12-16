@@ -11,6 +11,11 @@ pub trait Provider {
     fn tensor(&mut self, path: &str) -> R<Vec<f32>>;
     /// One dequantized row of the untied embedding module, returned as represented BF16.
     fn embedding(&mut self, path: &str, token: usize) -> R<Vec<f32>>;
+    /// Serving prefill uses the same head matrix with the opposite orientation.
+    #[cfg(pulsar_diagnostic)]
+    fn prefill_key(&mut self, _base: &str, _head: usize, _kv: &[f32]) -> R<Vec<f32>> {
+        Err("prefill K projection unavailable".into())
+    }
     /// MLX argpartition(-corrected, k-1)[:k] in native order (not sorted afterward).
     fn partition(&mut self, corrected: &[f32], k: usize) -> R<Vec<usize>>;
 }
@@ -376,13 +381,29 @@ struct LayerCache {
     state: Vec<f32>,
     latent: Vec<f32>,
     indexer: Vec<f32>,
+    #[cfg(pulsar_diagnostic)]
+    prefill: usize,
+    #[cfg(pulsar_diagnostic)]
+    heads: Vec<(Vec<f32>, Vec<f32>)>,
 }
 
 #[derive(Default)]
 pub struct DecodeState {
     layers: Vec<LayerCache>,
+    #[cfg(pulsar_diagnostic)]
+    prefill: usize,
     position: usize,
     failed: bool,
+}
+
+#[cfg(pulsar_diagnostic)]
+impl DecodeState {
+    pub fn serving(prefill: usize) -> Self {
+        Self {
+            prefill: if prefill > 1 { prefill } else { 0 },
+            ..Default::default()
+        }
+    }
 }
 
 fn kda(
@@ -482,6 +503,38 @@ fn kda(
     w.vector(i, "state.offset", &[cache.offset as f32])?;
     proj(p, b, "o_proj", None, &out, s.d)
 }
+fn attend(qh: &[f32], keys: &[f32], values: &[f32], scale_dim: usize) -> R<Vec<f32>> {
+    if qh.is_empty()
+        || keys.is_empty()
+        || keys.len() != values.len()
+        || keys.len() % qh.len() != 0
+        || scale_dim == 0
+    {
+        return Err("invalid attention geometry".into());
+    }
+    let mut scores: Vec<_> = keys
+        .chunks_exact(qh.len())
+        .map(|key| dot(qh, key) / (scale_dim as f32).sqrt())
+        .collect();
+    finite(&scores, "MLA scores")?;
+    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    for z in &mut scores {
+        *z = (*z - max).exp();
+    }
+    let denom: f32 = scores.iter().sum();
+    let mut value = vec![0.; qh.len()];
+    for (v, weight) in values.chunks_exact(qh.len()).zip(scores) {
+        for (acc, &lane) in value.iter_mut().zip(v) {
+            *acc = lane.mul_add(weight, *acc);
+        }
+    }
+    for z in &mut value {
+        *z = bf(*z / denom);
+    }
+    finite(&value, "attention reduction")?;
+    Ok(value)
+}
+
 fn mla(
     p: &mut impl Provider,
     w: &mut impl Witness,
@@ -518,30 +571,35 @@ fn mla(
     }
     w.vector(i, "mla.indexer", &cache.indexer)?;
     w.vector(i, "state.offset", &[cache.offset as f32])?;
+    // For the batched part of the serving prompt, the reference projects
+    // both K and V before attention. Advance causally one row at a time.
+    // Each head retains only the visible prefix. Keep the latent for decode.
+    #[cfg(pulsar_diagnostic)]
+    if cache.offset <= cache.prefill {
+        if cache.offset == 1 {
+            cache.heads.resize_with(s.sparse_h, Default::default);
+        }
+        let mut out = Vec::with_capacity(s.sparse_h * s.sparse_d);
+        for (h, q) in allq.chunks_exact(s.sparse_d).enumerate() {
+            let (keys, values) = &mut cache.heads[h];
+            let key = exact(p.prefill_key(b, h, &kv)?, s.sparse_d, "expanded K")?;
+            keys.extend(bvec(key, "expanded K")?);
+            values.extend(proj(p, b, "unembed_out", Some(h), &kv, s.sparse_d)?);
+            if keys.len() != cache.offset * s.sparse_d || values.len() != keys.len() {
+                return Err("expanded prefix geometry".into());
+            }
+            out.extend(attend(q, keys, values, s.sparse_d)?);
+        }
+        if cache.offset == cache.prefill {
+            cache.heads.clear();
+        }
+        return proj(p, b, "o_proj", None, &out, s.d);
+    }
     // Short-context index bypass. Query length one uses the latent as K and V.
     let mut out = Vec::with_capacity(s.sparse_h * s.sparse_d);
     for (h, q) in allq.chunks_exact(s.sparse_d).enumerate() {
         let qh = proj(p, b, "embed_q", Some(h), q, s.latent)?;
-        let mut scores: Vec<_> = cache
-            .latent
-            .chunks_exact(s.latent)
-            .map(|key| dot(&qh, key) / (s.sparse_d as f32).sqrt())
-            .collect();
-        finite(&scores, "MLA scores")?;
-        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        for z in &mut scores {
-            *z = (*z - max).exp();
-        }
-        let denom: f32 = scores.iter().sum();
-        let mut value = vec![0.; s.latent];
-        for (v, weight) in cache.latent.chunks_exact(s.latent).zip(scores) {
-            for (acc, &lane) in value.iter_mut().zip(v) {
-                *acc = lane.mul_add(weight, *acc);
-            }
-        }
-        for z in &mut value {
-            *z = bf(*z / denom);
-        }
+        let value = attend(&qh, &cache.latent, &cache.latent, s.sparse_d)?;
         let v = if cache.offset == 1 { &kv } else { &value };
         out.extend(proj(p, b, "unembed_out", Some(h), v, s.sparse_d)?);
     }
@@ -583,6 +641,10 @@ fn advance(
     state.failed = true;
     if state.position == 0 {
         state.layers.resize_with(s.layers, LayerCache::default);
+        #[cfg(pulsar_diagnostic)]
+        for c in &mut state.layers {
+            c.prefill = state.prefill;
+        }
     }
     if state.layers.len() != s.layers || state.layers.iter().any(|c| c.offset != state.position) {
         return Err("inconsistent layer offsets".into());
@@ -867,6 +929,12 @@ mod tests {
                 .map(|j| bf(x[j % x.len()] * (1. + (axis.unwrap_or(0) + j % 3) as f32 / 8.)))
                 .collect())
         }
+        #[cfg(pulsar_diagnostic)]
+        fn prefill_key(&mut self, b: &str, h: usize, kv: &[f32]) -> R<Vec<f32>> {
+            assert_eq!(kv.len(), SMALL.latent);
+            self.loads.push((format!("{b}.expanded_k"), Some(h)));
+            Ok(vec![kv[0], kv[1], bf(kv[0] + kv[1])])
+        }
         fn partition(&mut self, c: &[f32], k: usize) -> R<Vec<usize>> {
             let mut ids: Vec<_> = (0..c.len()).collect();
             ids.sort_by(|a, b| c[*b].total_cmp(&c[*a]));
@@ -895,6 +963,51 @@ mod tests {
             assert!((w.iter().sum::<f32>() - 2.5).abs() < 1e-5 && gap > 0.);
             self.routes.push((i, ids.to_vec()));
             Ok(())
+        }
+    }
+    #[test]
+    fn attention_keeps_the_original_scale_and_layout() {
+        assert_eq!(
+            attend(&[1., 0.], &[0., 0., 0., 1.], &[1., 2., 3., 4.], 4).unwrap(),
+            [2., 3.]
+        );
+        assert_eq!(
+            attend(&[1., 0.], &[2., 0., 0., 1.], &[1., 0., 0., 1.], 4).unwrap(),
+            [bf(1. / (1. + (-1f32).exp())), bf(1. / (1. + 1f32.exp()))]
+        );
+        assert!(attend(&[1.], &[0.], &[], 4).is_err());
+    }
+    #[cfg(pulsar_diagnostic)]
+    #[test]
+    fn batched_prefill_expands_only_the_prompt_then_uses_latent_history() {
+        for n in [0, 1, 3] {
+            let mut p = Tiny::default();
+            let mut state = DecodeState::serving(n);
+            for i in 0..5 {
+                p.loads.clear();
+                advance(&mut p, &mut Audit::default(), 1, SMALL, &mut state).unwrap();
+                let c = &state.layers[3];
+                assert_eq!(c.latent.len(), (i + 1) * SMALL.latent);
+                let expand = n > 1 && i < n;
+                assert_eq!(
+                    p.loads
+                        .iter()
+                        .filter(|(k, _)| k.ends_with(".expanded_k"))
+                        .count(),
+                    if expand { 2 } else { 0 }
+                );
+                assert_eq!(
+                    p.loads
+                        .iter()
+                        .filter(|(k, _)| k.ends_with(".embed_q"))
+                        .count(),
+                    if expand { 0 } else { 2 }
+                );
+                assert_eq!(c.heads.len(), if i + 1 < n { 2 } else { 0 });
+                for (k, v) in &c.heads {
+                    assert_eq!((k.len(), v.len()), ((i + 1) * 3, (i + 1) * 3));
+                }
+            }
         }
     }
     #[test]
