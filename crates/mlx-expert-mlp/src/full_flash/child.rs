@@ -216,22 +216,30 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
         if cold_set {
             state = graph::DecodeState::default();
         }
-        let input = tokens[position];
-        let dest = if sequence {
-            let dir = out.join(format!("p{position:04}"));
-            fs::create_dir(&dir).map_err(err)?;
-            dir
+        let count = if position == 0 && prefill > 1 {
+            prefill
         } else {
-            out.clone()
+            1
         };
-        let mut sink = Sink {
-            compact,
-            capture_state,
-            out: dest,
-            files: Default::default(),
-            routes: vec![],
-            bytes: 0,
-        };
+        let chunk = &tokens[position..position + count];
+        let mut sinks = Vec::with_capacity(count);
+        for i in position..position + count {
+            let dest = if sequence {
+                let dir = out.join(format!("p{i:04}"));
+                fs::create_dir(&dir).map_err(err)?;
+                dir
+            } else {
+                out.clone()
+            };
+            sinks.push(Sink {
+                compact,
+                capture_state,
+                out: dest,
+                files: Default::default(),
+                routes: vec![],
+                bytes: 0,
+            });
+        }
         ffi::verify_abi()?;
         let mut device = provider::Metal::open(
             source,
@@ -240,15 +248,27 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
         )?;
         let start = std::time::Instant::now();
         device.rows = cache.take();
-        let result =
-            graph::decode(&mut device, &mut sink, input, &mut state).and_then(|(row, id)| {
+        let batch = if count > 1 {
+            println!("batched prompt start {count}");
+            graph::prefill(&mut device, &mut sinks, chunk, &mut state)
+        } else {
+            graph::decode(&mut device, &mut sinks[0], chunk[0], &mut state).map(|one| vec![one])
+        };
+        let result = batch.and_then(|rows| {
+            if rows.len() != count {
+                return Err("incomplete prompt".into());
+            }
+            let mut ids = Vec::with_capacity(count);
+            for ((row, id), sink) in rows.into_iter().zip(&mut sinks) {
                 if row.len() != 154880 || sink.routes.len() != 42 {
                     return Err("incomplete diagnostic".into());
                 }
                 sink.floats("logits.f32", &row)?;
                 sink.file("winner.u32", &(id as u32).to_le_bytes())?;
-                Ok(id)
-            });
+                ids.push(id);
+            }
+            Ok(ids)
+        });
         let elapsed = start.elapsed().as_nanos() as u64;
         cache = device.rows.take();
         if let Some(c) = cache.as_mut() {
@@ -257,11 +277,28 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
         }
         let mut shutdown = false;
         let finished = device.finish_with_closeout(result, |status| shutdown = status.is_ok());
-        let index = json!({"mode":"diagnostic", "position":position, "input_id":input, "elapsed_ns":elapsed,
-        "shutdown_ok":shutdown, "complete":finished.is_ok(), "routes":sink.routes,
-        "vectors":"little-endian float32 flattened", "files":sink.files});
-        sink.file("index.json", &serde_json::to_vec(&index).map_err(err)?)?;
-        let (id, _) = finished?;
+        for (j, sink) in sinks.iter_mut().enumerate() {
+            let mut index = json!({"mode":"diagnostic","position":position+j,"input_id":chunk[j],
+                "shutdown_ok":shutdown, "complete":finished.is_ok(), "routes":sink.routes,
+                "vectors":"little-endian float32 flattened", "files":sink.files});
+            if count == 1 {
+                index["elapsed_ns"] = json!(elapsed);
+            } else {
+                index["prefill_rows"] = json!(count);
+                if j == 0 {
+                    index["batch_elapsed_ns"] = json!(elapsed);
+                }
+            }
+            sink.file("index.json", &serde_json::to_vec(&index).map_err(err)?)?;
+        }
+        let (ids, _) = finished?;
+        if count > 1 {
+            println!("batched prompt complete {count} ns {elapsed}");
+            position += count;
+            continue;
+        }
+        let id = ids[0];
+        let sink = &mut sinks[0];
         println!("position {position} diagnostic winner {id} ns {elapsed}");
         position += 1;
         if greedy && position == tokens.len() {

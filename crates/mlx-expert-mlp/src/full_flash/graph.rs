@@ -1,4 +1,4 @@
-//! Fixed GLM-5.3-Flash mixed-4/8 text-only graph. Token-at-a-time short-context decode.
+//! GLM-5.3-Flash mixed-4/8 text-only graph. Prompt prefill and incremental short-context decode.
 //! No reference, expected ID/logits, route override, or sampling input.
 //! Backend tensors use f32 buffers to carry represented bf16/F32 checkpoint values on the host.
 //! Packed matmuls, the router projection and original argpartition are provider operations.
@@ -11,6 +11,11 @@ pub trait Provider {
     fn tensor(&mut self, path: &str) -> R<Vec<f32>>;
     /// One dequantized row of the untied embedding module, returned as represented BF16.
     fn embedding(&mut self, path: &str, token: usize) -> R<Vec<f32>>;
+    /// Prompt rows only. Each output row is Q, K, V, forget A, gate A, beta.
+    #[cfg(pulsar_diagnostic)]
+    fn prefill_inputs(&mut self, _base: &str, _rows: &[Vec<f32>]) -> R<Vec<f32>> {
+        Err("batched KDA projection unavailable".into())
+    }
     /// Serving prefill uses the same head matrix with the opposite orientation.
     #[cfg(pulsar_diagnostic)]
     fn prefill_key(&mut self, _base: &str, _head: usize, _kv: &[f32]) -> R<Vec<f32>> {
@@ -427,7 +432,18 @@ impl DecodeState {
     }
 }
 
+#[cfg(pulsar_diagnostic)]
+pub const KDA_INPUTS: [&str; 6] = [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "forget_gate.f_a_proj",
+    "g_a_proj",
+    "b_proj",
+];
+
 fn kda(
+    fused: Option<&[f32]>,
     p: &mut impl Provider,
     w: &mut impl Witness,
     i: usize,
@@ -438,15 +454,29 @@ fn kda(
 ) -> R<Vec<f32>> {
     let hd = s.kda_d;
     let qn = s.kda_h * hd;
-    let mut mixed = Vec::with_capacity(3 * qn);
-    for key in ["q_proj", "k_proj", "v_proj"] {
-        mixed.extend(proj(p, b, key, None, x, qn)?);
-    }
-    let fa = proj(p, b, "forget_gate.f_a_proj", None, x, hd)?;
-    let a = proj(p, b, "forget_gate.f_b_proj", None, &fa, qn)?;
-    let gb = proj(p, b, "g_a_proj", None, x, hd)?;
-    let gate = proj(p, b, "g_b_proj", None, &gb, qn)?;
-    let beta = proj(p, b, "b_proj", None, x, s.kda_h)?;
+    let (mixed, a, gate, beta) = if let Some(row) = fused {
+        let width = 3 * qn;
+        if row.len() != width + 2 * hd + s.kda_h {
+            return Err("fused KDA row geometry".into());
+        }
+        let (mixed, tail) = row.split_at(width);
+        let (fa, tail) = tail.split_at(hd);
+        let (gb, beta) = tail.split_at(hd);
+        let a = proj(p, b, "forget_gate.f_b_proj", None, fa, qn)?;
+        let gate = proj(p, b, "g_b_proj", None, gb, qn)?;
+        (mixed.to_vec(), a, gate, beta.to_vec())
+    } else {
+        let mut mixed = Vec::with_capacity(3 * qn);
+        for key in ["q_proj", "k_proj", "v_proj"] {
+            mixed.extend(proj(p, b, key, None, x, qn)?);
+        }
+        let fa = proj(p, b, "forget_gate.f_a_proj", None, x, hd)?;
+        let a = proj(p, b, "forget_gate.f_b_proj", None, &fa, qn)?;
+        let gb = proj(p, b, "g_a_proj", None, x, hd)?;
+        let gate = proj(p, b, "g_b_proj", None, &gb, qn)?;
+        let beta = proj(p, b, "b_proj", None, x, s.kda_h)?;
+        (mixed, a, gate, beta)
+    };
     let decay_log = param(p, b, "forget_gate.A_log", s.kda_h)?;
     let dt = param(p, b, "forget_gate.dt_bias", qn)?;
     let cw = param(p, b, "conv1d.weight", 3 * qn * 4)?;
@@ -656,7 +686,44 @@ fn advance(
     s: Shape,
     state: &mut DecodeState,
 ) -> R<(Vec<f32>, usize)> {
-    if state.failed || state.position >= 2048 {
+    advance_rows(p, std::slice::from_mut(w), &[token], s, state)?
+        .pop()
+        .ok_or_else(|| "missing decode row".into())
+}
+
+#[cfg(pulsar_diagnostic)]
+pub fn prefill(
+    p: &mut impl Provider,
+    sinks: &mut [impl Witness],
+    tokens: &[usize],
+    state: &mut DecodeState,
+) -> R<Vec<(Vec<f32>, usize)>> {
+    if tokens.len() < 2
+        || tokens.len() > 255
+        || state.position != 0
+        || state.prefill != tokens.len()
+    {
+        return Err("expected fresh serving prefix".into());
+    }
+    advance_rows(p, sinks, tokens, FLASH, state)
+}
+
+// Layer-major for prompt input projections, chronological for all state updates.
+// Never include the last prompt token or a generated/forced token in the batch.
+fn advance_rows(
+    p: &mut impl Provider,
+    sinks: &mut [impl Witness],
+    tokens: &[usize],
+    s: Shape,
+    state: &mut DecodeState,
+) -> R<Vec<(Vec<f32>, usize)>> {
+    let count = tokens.len();
+    if state.failed
+        || count == 0
+        || count != sinks.len()
+        || count > 255
+        || state.position > 2048 - count
+    {
         return Err("invalid decode state or outside short-context bypass".into());
     }
     state.failed = true;
@@ -670,55 +737,88 @@ fn advance(
     if state.layers.len() != s.layers || state.layers.iter().any(|c| c.offset != state.position) {
         return Err("inconsistent layer offsets".into());
     }
-    if token >= s.vocab {
+    if tokens.iter().any(|&token| token >= s.vocab) {
         return Err("input outside text vocabulary".into());
     }
-    let emb = bvec(
-        exact(
-            p.embedding("language_model.model.embed_tokens", token)?,
-            s.d,
+    let mut streams = Vec::with_capacity(count);
+    for (&token, w) in tokens.iter().zip(sinks.iter_mut()) {
+        let emb = bvec(
+            exact(
+                p.embedding("language_model.model.embed_tokens", token)?,
+                s.d,
+                "embedding",
+            )?,
             "embedding",
-        )?,
-        "embedding",
-    )?;
-    let mut x = emb.repeat(4);
-    w.vector(0, "input.embedding", &emb)?;
+        )?;
+        streams.push(emb.repeat(4));
+        w.vector(0, "input.embedding", &emb)?;
+    }
     for i in 0..s.layers {
         let root = format!("language_model.model.layers.{i}");
         let att = format!("{root}.self_attn");
         let ffn = format!("{root}.mlp");
-        let a = hyper(p, &format!("{root}.attn_hc"), &x, s.d)?;
-        witness_mix(w, i, "mhc.attn", &a)?;
-        let y = norm(p, &root, "input_layernorm.weight", &a.collapsed)?;
-        let branch = if i % 4 == 3 {
-            mla(p, w, i, &att, &y, &mut state.layers[i], s)?
+        let mut mixes = Vec::with_capacity(count);
+        let mut inputs = Vec::with_capacity(count);
+        for (x, w) in streams.iter().zip(sinks.iter_mut()) {
+            let a = hyper(p, &format!("{root}.attn_hc"), x, s.d)?;
+            witness_mix(w, i, "mhc.attn", &a)?;
+            inputs.push(norm(p, &root, "input_layernorm.weight", &a.collapsed)?);
+            mixes.push(a);
+        }
+        let width = 3 * s.kda_d * s.kda_h + 2 * s.kda_d + s.kda_h;
+        #[cfg(pulsar_diagnostic)]
+        let fused = if count > 1 && i % 4 != 3 {
+            let z = exact(p.prefill_inputs(&att, &inputs)?, count * width, "fused KDA")?;
+            Some(bvec(z, "fused KDA")?)
         } else {
-            kda(p, w, i, &att, &y, &mut state.layers[i], s)?
+            None
         };
-        w.vector(i, "attention.output", &branch)?;
-        x = expand(&x, &branch, &a)?;
-        let m = hyper(p, &format!("{root}.ffn_hc"), &x, s.d)?;
-        witness_mix(w, i, "mhc.ffn", &m)?;
-        let y = norm(p, &root, "post_attention_layernorm.weight", &m.collapsed)?;
-        let branch = if i < s.dense_layers {
-            mlp(p, &ffn, None, &y, s.dense_ff)?
-        } else {
-            moe(p, w, i, &ffn, &y, s)?
-        };
-        w.vector(i, "ffn.output", &branch)?;
-        x = expand(&x, &branch, &m)?;
-        w.vector(i, "layer.streams", &x)?;
+        #[cfg(not(pulsar_diagnostic))]
+        let fused: Option<Vec<f32>> = None;
+        for j in 0..count {
+            let w = &mut sinks[j];
+            let a = &mixes[j];
+            let y = &inputs[j];
+            let x = &mut streams[j];
+            let branch = if i % 4 == 3 {
+                mla(p, w, i, &att, y, &mut state.layers[i], s)?
+            } else {
+                let row = fused.as_ref().map(|v| &v[j * width..(j + 1) * width]);
+                kda(row, p, w, i, &att, y, &mut state.layers[i], s)?
+            };
+            w.vector(i, "attention.output", &branch)?;
+            *x = expand(x, &branch, a)?;
+            let m = hyper(p, &format!("{root}.ffn_hc"), x, s.d)?;
+            witness_mix(w, i, "mhc.ffn", &m)?;
+            let y = norm(p, &root, "post_attention_layernorm.weight", &m.collapsed)?;
+            let branch = if i < s.dense_layers {
+                mlp(p, &ffn, None, &y, s.dense_ff)?
+            } else {
+                moe(p, w, i, &ffn, &y, s)?
+            };
+            w.vector(i, "ffn.output", &branch)?;
+            *x = expand(x, &branch, &m)?;
+            w.vector(i, "layer.streams", x)?;
+        }
+        #[cfg(pulsar_diagnostic)]
+        if count > 1 {
+            println!("prefill layer {i} complete");
+        }
     }
-    let pool: Vec<_> = (0..s.d)
-        .map(|j| bf((0..4).map(|h| x[h * s.d + j]).sum::<f32>() * 0.25))
-        .collect();
-    let n = norm(p, "language_model.model", "norm.weight", &pool)?;
-    w.vector(s.layers, "final.norm", &n)?;
-    let logits = proj(p, "language_model", "lm_head", None, &n, s.vocab)?;
-    let winner = greedy(&logits)?;
-    state.position += 1;
+    let mut result = Vec::with_capacity(count);
+    for (x, w) in streams.iter().zip(sinks.iter_mut()) {
+        let pool: Vec<_> = (0..s.d)
+            .map(|j| bf((0..4).map(|h| x[h * s.d + j]).sum::<f32>() * 0.25))
+            .collect();
+        let n = norm(p, "language_model.model", "norm.weight", &pool)?;
+        w.vector(s.layers, "final.norm", &n)?;
+        let logits = proj(p, "language_model", "lm_head", None, &n, s.vocab)?;
+        let winner = greedy(&logits)?;
+        result.push((logits, winner));
+    }
+    state.position += count;
     state.failed = false;
-    Ok((logits, winner))
+    Ok(result)
 }
 fn greedy(logits: &[f32]) -> R<usize> {
     finite(logits, "full logits")?;
@@ -968,6 +1068,19 @@ mod tests {
                 .collect())
         }
         #[cfg(pulsar_diagnostic)]
+        fn prefill_inputs(&mut self, b: &str, rows: &[Vec<f32>]) -> R<Vec<f32>> {
+            let mut out = Vec::new();
+            for x in rows {
+                for key in KDA_INPUTS {
+                    out.extend(self.linear(&format!("{b}.{key}"), None, x)?);
+                }
+            }
+            if self.bad {
+                out.pop();
+            }
+            Ok(out)
+        }
+        #[cfg(pulsar_diagnostic)]
         fn prefill_key(&mut self, b: &str, h: usize, kv: &[f32]) -> R<Vec<f32>> {
             assert_eq!(kv.len(), SMALL.latent);
             self.loads.push((format!("{b}.expanded_k"), Some(h)));
@@ -1014,6 +1127,39 @@ mod tests {
             [bf(1. / (1. + (-1f32).exp())), bf(1. / (1. + 1f32.exp()))]
         );
         assert!(attend(&[1.], &[0.], &[], 4).is_err());
+    }
+    #[cfg(pulsar_diagnostic)]
+    #[test]
+    fn prompt_batch_keeps_chronological_states_and_decode() {
+        let tokens = [1, 4, 3];
+        let mut p = Tiny::default();
+        let mut batch = DecodeState::serving(3);
+        let mut serial = DecodeState::serving(3);
+        let mut sinks = [Audit::default(), Audit::default(), Audit::default()];
+        let results = advance_rows(&mut p, &mut sinks, &tokens, SMALL, &mut batch).unwrap();
+        for (j, &token) in tokens.iter().enumerate() {
+            let mut one = Audit::default();
+            assert_eq!(
+                results[j],
+                advance(&mut p, &mut one, token, SMALL, &mut serial).unwrap()
+            );
+            assert_eq!(sinks[j].obs, one.obs);
+            assert_eq!(sinks[j].routes, one.routes);
+        }
+        let mut x = Audit::default();
+        let mut y = Audit::default();
+        assert_eq!(
+            advance(&mut p, &mut x, 5, SMALL, &mut batch).unwrap(),
+            advance(&mut p, &mut y, 5, SMALL, &mut serial).unwrap()
+        );
+        assert_eq!(x.obs, y.obs);
+        let mut fresh = DecodeState::serving(3);
+        p.bad = true;
+        let mut sinks = [Audit::default(), Audit::default(), Audit::default()];
+        assert!(advance_rows(&mut p, &mut sinks, &tokens, SMALL, &mut fresh)
+            .unwrap_err()
+            .contains("fused KDA"));
+        assert!(fresh.failed);
     }
     #[cfg(pulsar_diagnostic)]
     #[test]

@@ -398,6 +398,65 @@ impl Provider for Metal {
         }
         self.run_tile(&m, t, 1, None)
     }
+    // The serving prefill uses one QMM over the real prompt matrix. Read
+    // checked row tiles and concatenate only on the output axis. Do not
+    // include decode rows or change the original block layout for them.
+    #[cfg(pulsar_diagnostic)]
+    fn prefill_inputs(&mut self, base: &str, rows: &[Vec<f32>]) -> R<Vec<f32>> {
+        const D: usize = 4096;
+        const N: usize = 24896;
+        if !(2..=255).contains(&rows.len()) || rows.iter().any(|r| r.len() != D) {
+            return Err("KDA prefill input geometry".into());
+        }
+        let load = std::time::Instant::now();
+        let mut blocks = [
+            Vec::with_capacity(N * D),
+            Vec::with_capacity(N * D / 32),
+            Vec::with_capacity(N * D / 32),
+        ];
+        for (key, expected) in crate::graph::KDA_INPUTS
+            .into_iter()
+            .zip([8192, 8192, 8192, 128, 128, 64])
+        {
+            let m = self
+                .src
+                .matrix(&format!("{base}.{key}"), None)
+                .map_err(err)?;
+            if (m.rows, m.cols, m.bits) != (expected, D, 8) {
+                return Err(format!("prefill matrix geometry {key}"));
+            }
+            for off in (0..expected).step_by(MAX_ROWS) {
+                let tile = self
+                    .src
+                    .tile(&m, off, (expected - off).min(MAX_ROWS))
+                    .map_err(err)?;
+                for (dest, src) in blocks.iter_mut().zip(tile) {
+                    dest.extend_from_slice(&src);
+                }
+            }
+        }
+        let [pw, sc, bi] = blocks;
+        let x: Vec<f32> = rows.iter().flatten().copied().collect();
+        let started = std::time::Instant::now();
+        let result = native_tile(
+            &self.ctx,
+            D,
+            8,
+            N,
+            &pw,
+            &sc,
+            &bi,
+            Some(&x),
+            true,
+            rows.len(),
+        )?;
+        if let Some(cache) = self.rows.as_mut() {
+            cache.times[0] += (started - load).as_nanos() as u64;
+            cache.times[3] += started.elapsed().as_nanos() as u64;
+        }
+        Ok(result)
+    }
+
     #[cfg(pulsar_diagnostic)]
     fn prefill_key(&mut self, base: &str, h: usize, kv: &[f32]) -> R<Vec<f32>> {
         let path = format!("{base}.embed_q");
@@ -535,6 +594,30 @@ fn oriented_tile(
             &out.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
         );
     }
+    native_tile(ctx, cols, bits, n, pw, sc, bi, x, transpose, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn native_tile(
+    ctx: &NativeContext,
+    cols: usize,
+    bits: u32,
+    n: usize,
+    pw: &[u8],
+    sc: &[u8],
+    bi: &[u8],
+    x: Option<&[f32]>,
+    transpose: bool,
+    batch: usize,
+) -> R<Vec<f32>> {
+    let reduction = if transpose { cols } else { n };
+    if batch == 0
+        || batch > 255
+        || (batch > 1 && (n != 24896 || cols != 4096 || bits != 8 || !transpose || x.is_none()))
+        || x.is_some_and(|v| v.len() != batch * reduction)
+    {
+        return Err("invalid native projection batch".into());
+    }
     let w = ctx
         .import(Dtype::U32, &[n, cols * bits as usize / 32], pw)
         .map_err(err)?;
@@ -548,7 +631,9 @@ fn oriented_tile(
             }
             raw.extend_from_slice(&((t.to_bits() >> 16) as u16).to_le_bytes());
         }
-        let v = ctx.import(Dtype::BF16, &[1, x.len()], &raw).map_err(err)?;
+        let v = ctx
+            .import(Dtype::BF16, &[batch, reduction], &raw)
+            .map_err(err)?;
         ctx.quantized_matmul(&v, &w, &scale, &bias, transpose, 64, bits)
             .map_err(err)?
     } else {
@@ -556,7 +641,7 @@ fn oriented_tile(
     };
     let out = z.evaluate().map_err(err)?.host_copy().map_err(err)?;
     let shape = if x.is_some() {
-        [1, if transpose { n } else { cols }]
+        [batch, if transpose { n } else { cols }]
     } else {
         [n, cols]
     };
