@@ -471,17 +471,20 @@ impl Provider for Metal {
     }
 
     #[cfg(pulsar_diagnostic)]
-    fn prefill_forget(&mut self, base: &str, fa: &[f32], count: usize) -> R<Vec<f32>> {
+    fn prefill_gate(&mut self, base: &str, key: &str, input: &[f32], count: usize) -> R<Vec<f32>> {
         const N: usize = 8192;
         const D: usize = 128;
-        if !(2..=255).contains(&count) || fa.len() != count * D {
-            return Err("forget prefill input geometry".into());
+        if !matches!(key, "g_b_proj" | "forget_gate.f_b_proj")
+            || !(2..=255).contains(&count)
+            || input.len() != count * D
+        {
+            return Err("gate prefill input geometry".into());
         }
         let started = std::time::Instant::now();
-        let path = format!("{base}.forget_gate.f_b_proj");
+        let path = format!("{base}.{key}");
         let m = self.src.matrix(&path, None).map_err(err)?;
         if (m.rows, m.cols, m.bits) != (N, D, 8) {
-            return Err("forget prefill matrix geometry".into());
+            return Err("gate prefill matrix geometry".into());
         }
         let mut blocks = [Vec::new(), Vec::new(), Vec::new()];
         for off in (0..N).step_by(MAX_ROWS) {
@@ -495,7 +498,7 @@ impl Provider for Metal {
         }
         let [pw, sc, bi] = blocks;
         let ready = std::time::Instant::now();
-        let y = native_tile(&self.ctx, D, 8, N, &pw, &sc, &bi, Some(fa), true, count)?;
+        let y = native_tile(&self.ctx, D, 8, N, &pw, &sc, &bi, Some(input), true, count)?;
         if let Some(cache) = self.rows.as_mut() {
             cache.times[0] += (ready - started).as_nanos() as u64;
             cache.times[3] += ready.elapsed().as_nanos() as u64;

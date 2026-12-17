@@ -282,6 +282,81 @@ def forget_control(lm, mx, np, prompt, dest):
                        max_abs=float(np.max(np.abs(x-y))), files=files), f)
 
 
+def output_control(lm, mx, np, prompt, dest):
+    """Hold prefill layer input fixed. Replace one matrix call at a time."""
+    from glm53_flash_mlx.glm5_next import language as lang
+    checked(lang, "language")
+    layer = lm.model.layers[0]
+    att = layer.self_attn
+    assert layer.is_linear and att.fuse_in and len(prompt) == 149
+    emb = lm.model.embed_tokens(mx.array([prompt], dtype=mx.int32))[:, :148]
+    x = mx.contiguous(mx.broadcast_to(emb[:, :, None, :], (1, 148, 4, 4096)))
+    inp, post, comb = layer.attn_hc(x)
+    inp = layer.input_layernorm(inp)
+    mx.eval(inp, post, comb)
+    cls = type(att.o_proj)
+    original = cls.__call__
+    targets = dict(gate=att.g_b_proj, output=att.o_proj)
+    originals = {}
+
+    def tiled(proj, z):
+        assert (proj.bits, proj.group_size) == (8, 64) and not hasattr(proj, "bias")
+        assert z.shape[:2] == (1, 148) and z.dtype == mx.bfloat16
+        tiles = []
+        for i in range(0, proj.weight.shape[0], 4096):
+            s = slice(i, i + 4096)
+            w, sc, b = proj.weight[s], proj.scales[s], proj.biases[s]
+            tiles.append(mx.concatenate([
+                mx.quantized_matmul(mx.contiguous(z[0, j:j+1]), w, sc, b,
+                                    transpose=True, group_size=64, bits=8)
+                for j in range(148)], axis=0))
+        return mx.concatenate(tiles, axis=-1)[None, :, :]
+
+    def call(proj, z):
+        for name, target in targets.items():
+            if proj is target:
+                if selected is None:
+                    value = original(proj, z)
+                    originals[name] = (z, value)
+                    return value
+                if selected == name:
+                    assert bool(mx.array_equal(z, originals[name][0]).item()) and not changed
+                    changed.append(tiled(proj, z))
+                    return changed[0]
+        return original(proj, z)
+
+    def stats(p, r):
+        assert p.shape == r.shape and p.dtype == r.dtype == mx.bfloat16
+        a, b = [np.asarray(y.astype(mx.float32)) for y in (p, r)]
+        assert np.isfinite(a).all() and np.isfinite(b).all()
+        d = np.abs(a - b)
+        return dict(n=a.size, unequal=int((d != 0).sum()), max_abs=float(d.max()),
+                    sum_abs=float(d.sum(dtype=np.float64)))
+
+    results = {}
+    cls.__call__ = call
+    try:
+        for selected in (None, "gate", "output"):
+            changed = []
+            cache = lm.make_cache()[0]
+            branch = att(inp, lang.create_ssm_mask(emb, cache), cache)
+            merged = lang.hc_expand(branch, x, post, comb)
+            streams = layer._ffn_block(merged)
+            mx.eval(branch, streams)
+            if selected is None:
+                baseline = (branch, streams)
+                assert set(originals) == set(targets)
+            else:
+                results[selected] = dict(projection=stats(originals[selected][1], changed[0]),
+                                         attention=stats(baseline[0], branch),
+                                         streams=stats(baseline[1], streams))
+    finally:
+        cls.__call__ = original
+    mx.synchronize()
+    with (dest / "index.json").open("x") as f:
+        json.dump(results, f, allow_nan=False)
+
+
 def generate(mx, mode, plan, dest, site, pack):
     import numpy as np
     import run_offload
@@ -336,6 +411,8 @@ def generate(mx, mode, plan, dest, site, pack):
         lm = model.language_model
         if probe and plan.get('forget_control'):
             return forget_control(lm, mx, np, prompt, dest)
+        if probe and plan.get('output_control'):
+            return output_control(lm, mx, np, prompt, dest)
         rows, steps = {}, {}
         cache = None
         generated, summaries = [], []
