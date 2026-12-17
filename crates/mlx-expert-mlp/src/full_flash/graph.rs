@@ -16,6 +16,11 @@ pub trait Provider {
     fn prefill_inputs(&mut self, _base: &str, _rows: &[Vec<f32>]) -> R<Vec<f32>> {
         Err("batched KDA projection unavailable".into())
     }
+    /// Second forget projection over all real prefill rows, before recurrence.
+    #[cfg(pulsar_diagnostic)]
+    fn prefill_forget(&mut self, _base: &str, _fa: &[f32], _count: usize) -> R<Vec<f32>> {
+        Err("batched KDA forget projection unavailable".into())
+    }
     /// Serving prefill uses the same head matrix with the opposite orientation.
     #[cfg(pulsar_diagnostic)]
     fn prefill_key(&mut self, _base: &str, _head: usize, _kv: &[f32]) -> R<Vec<f32>> {
@@ -478,7 +483,7 @@ pub const KDA_INPUTS: [&str; 6] = [
 ];
 
 fn kda(
-    fused: Option<&[f32]>,
+    fused: Option<(&[f32], &[f32])>,
     p: &mut impl Provider,
     w: &mut impl Witness,
     i: usize,
@@ -489,15 +494,15 @@ fn kda(
 ) -> R<Vec<f32>> {
     let hd = s.kda_d;
     let qn = s.kda_h * hd;
-    let (mixed, a, gate, beta) = if let Some(row) = fused {
+    let (mixed, a, gate, beta) = if let Some((row, forget)) = fused {
         let width = 3 * qn;
-        if row.len() != width + 2 * hd + s.kda_h {
+        if row.len() != width + 2 * hd + s.kda_h || forget.len() != qn {
             return Err("fused KDA row geometry".into());
         }
         let (mixed, tail) = row.split_at(width);
-        let (fa, tail) = tail.split_at(hd);
+        let (_, tail) = tail.split_at(hd);
         let (gb, beta) = tail.split_at(hd);
-        let a = proj(p, b, "forget_gate.f_b_proj", None, fa, qn)?;
+        let a = forget.to_vec();
         let gate = proj(p, b, "g_b_proj", None, gb, qn)?;
         (mixed.to_vec(), a, gate, beta.to_vec())
     } else {
@@ -804,12 +809,25 @@ fn advance_rows(
         #[cfg(pulsar_diagnostic)]
         let fused = if count > 1 && i % 4 != 3 {
             let z = exact(p.prefill_inputs(&att, &inputs)?, count * width, "fused KDA")?;
-            Some(bvec(z, "fused KDA")?)
+            let z = bvec(z, "fused KDA")?;
+            // Preserve the serving projection shape before slicing for the
+            // chronological state updates. Only f_a feeds this second matmul.
+            let n = s.kda_d * s.kda_h;
+            let mut fa = Vec::with_capacity(count * s.kda_d);
+            for row in z.chunks_exact(width) {
+                fa.extend_from_slice(&row[3 * n..3 * n + s.kda_d]);
+            }
+            let a = exact(
+                p.prefill_forget(&att, &fa, count)?,
+                count * n,
+                "prefill forget",
+            )?;
+            Some((z, bvec(a, "prefill forget")?))
         } else {
             None
         };
         #[cfg(not(pulsar_diagnostic))]
-        let fused: Option<Vec<f32>> = None;
+        let fused: Option<(Vec<f32>, Vec<f32>)> = None;
         for j in 0..count {
             let w = &mut sinks[j];
             let a = &mixes[j];
@@ -818,7 +836,10 @@ fn advance_rows(
             let branch = if i % 4 == 3 {
                 mla(p, w, i, &att, y, &mut state.layers[i], s)?
             } else {
-                let row = fused.as_ref().map(|v| &v[j * width..(j + 1) * width]);
+                let row = fused.as_ref().map(|(v, a)| {
+                    let n = s.kda_d * s.kda_h;
+                    (&v[j * width..(j + 1) * width], &a[j * n..(j + 1) * n])
+                });
                 kda(row, p, w, i, &att, y, &mut state.layers[i], s)?
             };
             w.vector(i, "attention.output", &branch)?;
@@ -1116,6 +1137,16 @@ mod tests {
             Ok(out)
         }
         #[cfg(pulsar_diagnostic)]
+        fn prefill_forget(&mut self, b: &str, fa: &[f32], count: usize) -> R<Vec<f32>> {
+            assert_eq!(fa.len(), count * SMALL.kda_d);
+            self.loads.push((format!("{b}.batch_fb"), Some(count)));
+            let mut out = Vec::new();
+            for v in fa.chunks_exact(SMALL.kda_d) {
+                out.extend(self.linear(&format!("{b}.forget_gate.f_b_proj"), None, v)?);
+            }
+            Ok(out)
+        }
+        #[cfg(pulsar_diagnostic)]
         fn prefill_key(&mut self, b: &str, h: usize, kv: &[f32]) -> R<Vec<f32>> {
             assert_eq!(kv.len(), SMALL.latent);
             self.loads.push((format!("{b}.expanded_k"), Some(h)));
@@ -1172,6 +1203,17 @@ mod tests {
         let mut serial = DecodeState::serving(3);
         let mut sinks = [Audit::default(), Audit::default(), Audit::default()];
         let results = advance_rows(&mut p, &mut sinks, &tokens, SMALL, &mut batch).unwrap();
+        let calls: Vec<_> = p
+            .loads
+            .iter()
+            .filter(|(k, _)| k.ends_with(".batch_fb"))
+            .map(|(_, n)| *n)
+            .collect();
+        assert_eq!(
+            calls,
+            vec![Some(tokens.len()); (0..SMALL.layers).filter(|i| i % 4 != 3).count()]
+        );
+        p.loads.clear();
         for (j, &token) in tokens.iter().enumerate() {
             let mut one = Audit::default();
             assert_eq!(
@@ -1188,6 +1230,7 @@ mod tests {
             advance(&mut p, &mut y, 5, SMALL, &mut serial).unwrap()
         );
         assert_eq!(x.obs, y.obs);
+        assert!(!p.loads.iter().any(|(k, _)| k.ends_with(".batch_fb")));
         let mut fresh = DecodeState::serving(3);
         p.bad = true;
         let mut sinks = [Audit::default(), Audit::default(), Audit::default()];

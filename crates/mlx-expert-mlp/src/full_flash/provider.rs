@@ -471,6 +471,39 @@ impl Provider for Metal {
     }
 
     #[cfg(pulsar_diagnostic)]
+    fn prefill_forget(&mut self, base: &str, fa: &[f32], count: usize) -> R<Vec<f32>> {
+        const N: usize = 8192;
+        const D: usize = 128;
+        if !(2..=255).contains(&count) || fa.len() != count * D {
+            return Err("forget prefill input geometry".into());
+        }
+        let started = std::time::Instant::now();
+        let path = format!("{base}.forget_gate.f_b_proj");
+        let m = self.src.matrix(&path, None).map_err(err)?;
+        if (m.rows, m.cols, m.bits) != (N, D, 8) {
+            return Err("forget prefill matrix geometry".into());
+        }
+        let mut blocks = [Vec::new(), Vec::new(), Vec::new()];
+        for off in (0..N).step_by(MAX_ROWS) {
+            let tile = self
+                .src
+                .tile(&m, off, (N - off).min(MAX_ROWS))
+                .map_err(err)?;
+            for (dest, src) in blocks.iter_mut().zip(tile) {
+                dest.extend_from_slice(&src);
+            }
+        }
+        let [pw, sc, bi] = blocks;
+        let ready = std::time::Instant::now();
+        let y = native_tile(&self.ctx, D, 8, N, &pw, &sc, &bi, Some(fa), true, count)?;
+        if let Some(cache) = self.rows.as_mut() {
+            cache.times[0] += (ready - started).as_nanos() as u64;
+            cache.times[3] += ready.elapsed().as_nanos() as u64;
+        }
+        Ok(y)
+    }
+
+    #[cfg(pulsar_diagnostic)]
     fn prefill_key(&mut self, base: &str, h: usize, kv: &[f32]) -> R<Vec<f32>> {
         let path = format!("{base}.embed_q");
         let m = self.src.matrix(&path, Some(h)).map_err(err)?;
@@ -626,7 +659,11 @@ fn native_tile(
     let reduction = if transpose { cols } else { n };
     if batch == 0
         || batch > 255
-        || (batch > 1 && (n != 24896 || cols != 4096 || bits != 8 || !transpose || x.is_none()))
+        || (batch > 1
+            && (!matches!((n, cols), (24896, 4096) | (8192, 128))
+                || bits != 8
+                || !transpose
+                || x.is_none()))
         || x.is_some_and(|v| v.len() != batch * reduction)
     {
         return Err("invalid native projection batch".into());
