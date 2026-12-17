@@ -28,6 +28,8 @@ struct Sink {
     compact: bool,
     #[cfg(pulsar_diagnostic)]
     capture_state: bool,
+    #[cfg(pulsar_diagnostic)]
+    trace_kda0: bool,
     out: PathBuf,
     files: serde_json::Map<String, Value>,
     routes: Vec<Value>,
@@ -70,6 +72,7 @@ impl graph::Witness for Sink {
     fn vector(&mut self, l: usize, n: &str, x: &[f32]) -> R<()> {
         #[cfg(pulsar_diagnostic)]
         if self.compact
+            && !(self.trace_kda0 && l == 0 && n.starts_with("kda."))
             && !(self.capture_state
                 && matches!(
                     n,
@@ -154,6 +157,7 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
     if args.len() != 5 {
         return Err("expected diagnostic input, witness, weights and fresh output".into());
     }
+    let isolate = args[0] == "--router-pair";
     let sequence = args[0] != "--diagnostic";
     let cold_set = args[0] == "--regression";
     let greedy = args[0] == "--greedy";
@@ -162,7 +166,10 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
     let mut limit = 0;
     let mut capture_state = false;
     let mut prefill = 0;
-    let mut tokens: Vec<usize> = if greedy || teacher {
+    let mut probe = false;
+    let mut tokens: Vec<usize> = if isolate {
+        Vec::new()
+    } else if greedy || teacher {
         let plan = read_json(Path::new(&args[1]), 64 << 10)?;
         limit = serde_json::from_value(plan["count"].clone()).map_err(err)?;
         capture_state = plan["state"].as_bool().ok_or("state")?;
@@ -179,6 +186,11 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
             {
                 return Err("invalid teacher prefix".into());
             }
+            probe = plan["m63"].as_bool().unwrap_or(false);
+            if probe && (prompt.len() != 149 || forced.len() != 62 || limit != 64 || capture_state)
+            {
+                return Err("M63 needs the original M prompt and 62 forced tokens".into());
+            }
             prompt.extend(forced);
         } else if plan.get("forced").is_some() {
             return Err("unexpected teacher tokens".into());
@@ -193,7 +205,8 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
             .parse::<usize>()
             .map_err(err)?]
     };
-    if tokens.is_empty() || tokens.len() > 2048 || tokens.iter().any(|t| *t >= 154880) {
+    if (!isolate && tokens.is_empty()) || tokens.len() > 2048 || tokens.iter().any(|t| *t >= 154880)
+    {
         return Err("invalid text sequence".into());
     }
     let source = Path::new(&args[3]);
@@ -207,6 +220,56 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
         || out.read_dir().map_err(err)?.next().is_some()
     {
         return Err("fresh private directory required".into());
+    }
+    let snapshot = "a2b1a6822bf21b8459952e1a0124d00b44f8008167c09f3dbf5099eb4d98deea";
+    if isolate {
+        // Exactly two raw BF16 rows, packed then Rust, evaluated individually.
+        use std::io::Read;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&args[1])
+            .map_err(err)?;
+        if !file.metadata().map_err(err)?.is_file() {
+            return Err("router inputs".into());
+        }
+        let mut raw = Vec::new();
+        file.take(16385).read_to_end(&mut raw).map_err(err)?;
+        if raw.len() != 16384 {
+            return Err("expected two BF16 inputs".into());
+        }
+        ffi::verify_abi()?;
+        let mut device = provider::Metal::open(source, snapshot, &witness)?;
+        let mut sink = Sink {
+            compact: false,
+            capture_state: false,
+            trace_kda0: false,
+            out,
+            files: Default::default(),
+            routes: vec![],
+            bytes: 0,
+        };
+        let observed = (|| -> R<()> {
+            for (name, row) in ["packed", "rust"].iter().zip(raw.chunks_exact(8192)) {
+                let x: Vec<f32> = row
+                    .chunks_exact(2)
+                    .map(|v| f32::from_bits((u16::from_le_bytes([v[0], v[1]]) as u32) << 16))
+                    .collect();
+                let (scores, ids, weights) = graph::isolated_router(&mut device, &x)?;
+                sink.floats(&format!("{name}.corrected.f32"), &scores)?;
+                sink.floats(&format!("{name}.weights.f32"), &weights)?;
+                sink.file(
+                    &format!("{name}.ids.u32"),
+                    &ids.into_iter()
+                        .flat_map(|v| (v as u32).to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )?;
+            }
+            Ok(())
+        })();
+        let (_, close) = device.finish_after(observed)?;
+        let index = json!({"inputs":sha256_hex(&raw),"files":sink.files,"layer":10,"close":close});
+        return sink.file("index.json", &serde_json::to_vec(&index).map_err(err)?);
     }
     let mut state = graph::DecodeState::serving(prefill);
     let mut cache = sequence.then(provider::RowCache::default);
@@ -232,8 +295,9 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
                 out.clone()
             };
             sinks.push(Sink {
-                compact,
+                compact: compact && !(probe && i == 210),
                 capture_state,
+                trace_kda0: probe && matches!(i, 148 | 209),
                 out: dest,
                 files: Default::default(),
                 routes: vec![],
@@ -241,7 +305,6 @@ fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
             });
         }
         ffi::verify_abi()?;
-        let snapshot = "a2b1a6822bf21b8459952e1a0124d00b44f8008167c09f3dbf5099eb4d98deea";
         let mut device = if count > 1 {
             provider::Metal::open_prompt(source, snapshot, &witness, chunk.len())?
         } else {
@@ -329,6 +392,7 @@ pub fn run() -> R<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|x| {
         x == "--diagnostic"
+            || x == "--router-pair"
             || x == "--decode"
             || x == "--regression"
             || x == "--teacher"

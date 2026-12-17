@@ -28,14 +28,14 @@ def checked(module, key):
     return data.decode()
 
 
-def install(model, mx, rows, steps):
+def install(model, mx, rows, steps, *, router_only=False):
     from glm53_flash_mlx.glm5_next import language as lang
     from mlx_vlm.models import gated_delta as delta
     bindings = {"language": lang, "delta": delta, "gate": lang._dsv32}
     texts = {k: checked(m, k) for k, m in bindings.items()}
     layers = {id(layer): i for i, layer in enumerate(model.model.layers)}
     assert len(layers) == 45
-    i = -1
+    i = 10 if router_only else -1
 
     def start(layer):
         nonlocal i
@@ -104,6 +104,8 @@ def install(model, mx, rows, steps):
     edit("language", "Glm5NextMoEGate", "__call__", [
         ("return _dsv32.group_expert_select(", "r = _dsv32.group_expert_select("),
         ("self.norm_topk_prob)", "self.norm_topk_prob)\n    return take_route(r)")])
+    if router_only:
+        return
     edit("language", "Glm5NextMoE", "__call__", [
         ("if self.config.n_shared_experts", "observe('moe.routed', y)\n    if self.config.n_shared_experts"),
         ("y + self.shared_experts(x)", "y + observe('moe.shared', self.shared_experts(x))")])
@@ -140,7 +142,7 @@ def main():
     os.umask(0o077)
     parity = sys.argv[1] == "--g1"
     sequence = sys.argv[1] == "--decode"
-    g2 = sys.argv[1] in ("--regression", "--g2")
+    g2 = sys.argv[1] in ("--regression", "--g2", "--router-pair")
     token, dest, loader, upstream, site, pack = sys.argv[2 if parity or sequence or g2 else 1:]
     tokens = json.loads(Path(token).read_bytes()) if sequence or g2 else [int(token)]
     dest = Path(dest)
@@ -175,6 +177,111 @@ CASES = [
 ]
 
 
+def isolated_gate(lm, mx, np, plan, dest):
+    """Two independent one-row calls with the existing layer-10 gate."""
+    pair = Path(plan["pair"])
+    assert not pair.is_symlink() and pair.is_file()
+    with pair.open("rb") as f:
+        data = f.read(16385)
+    assert len(data) == 16384 and hashlib.sha256(data).hexdigest() == plan["sha256"]
+    words = np.frombuffer(data, "<u2").reshape(2, 4096)
+    assert not ((words & 0x7f80) == 0x7f80).any()
+    rows = {}
+    install(lm, mx, rows, {}, router_only=True)
+    gate = lm.model.layers[10].mlp.gate
+    files = {}
+    for name, raw in zip(("packed", "rust"), words):
+        rows.clear()
+        x = mx.array(raw.copy(), dtype=mx.uint16).view(mx.bfloat16).reshape(1, 1, 4096)
+        ids, weights = gate(x)
+        corrected, = rows["10.moe.corrected"]
+        mx.eval(ids, weights, corrected)
+        for k, a, n, dt in (("corrected.f32", corrected, 288, "<f4"),
+                            ("weights.f32", weights, 8, "<f4"),
+                            ("ids.u32", ids, 8, "<u4")):
+            v = np.asarray(a)
+            assert v.size == n and v.dtype == np.dtype(dt) and np.isfinite(v).all()
+            buf = v.tobytes()
+            key = f"{name}.{k}"
+            with (dest / key).open("xb") as out:
+                out.write(buf)
+            files[key] = {"bytes": len(buf), "sha256": hashlib.sha256(buf).hexdigest()}
+    mx.synchronize()
+    with (dest / "index.json").open("x") as out:
+        json.dump(dict(inputs=plan["sha256"], files=files, layer=10), out, sort_keys=True)
+
+
+def forget_control(lm, mx, np, prompt, dest):
+    """Isolate one prefill projection. Do not grade the resulting state."""
+    from glm53_flash_mlx.glm5_next import language as lang
+    from mlx_vlm.models import gated_delta as delta
+    checked(lang, "language")
+    checked(delta, "delta")
+    layer = lm.model.layers[0]
+    att = layer.self_attn
+    assert layer.is_linear and att.fuse_in and len(prompt) == 149
+    proj = att.forget_gate.f_b_proj
+    assert (proj.bits, proj.group_size) == (8, 64) and not hasattr(proj, "bias")
+    assert proj.weight.shape == (8192, 32)
+    observations = []
+    original = lang.gated_delta_update
+    assert original is delta.gated_delta_update
+
+    def record(*args, **kw):
+        observations.append((args, kw))
+        return original(*args, **kw)
+
+    cache = lm.make_cache()[0]
+    emb = lm.model.embed_tokens
+    lang.gated_delta_update = record
+    try:
+        for h in (emb(mx.array([prompt], dtype=mx.int32))[:, :148],
+                  emb(mx.array([[prompt[148]]], dtype=mx.int32))):
+            mask = lang.create_ssm_mask(h, cache)
+            x = mx.contiguous(mx.broadcast_to(h[:, :, None, :], (1, h.shape[1], 4, 4096)))
+            inp = layer.input_layernorm(layer.attn_hc(x)[0])
+            if h.shape[1] == 148:
+                pre = inp
+            att(inp, mask, cache)
+            mx.eval(cache.state)
+    finally:
+        lang.gated_delta_update = original
+    (a, kw), (last, last_kw) = observations
+    assert kw["state"] is None and a[3].shape == (1, 148, 64, 128)
+    fa = att._fused_in_proj(pre)[3]
+    assert fa.dtype == mx.bfloat16 and fa.shape == (1, 148, 128)
+    batch = proj(fa).reshape(a[3].shape)
+    assert bool(mx.array_equal(batch, a[3]).item())
+    # Same packed projection. Vary only dispatch from [148,128] to the
+    # candidate's one row and two 4096-output tiles.
+    def tile(i, j):
+        s = slice(j, j+4096)
+        return mx.quantized_matmul(mx.contiguous(fa[0, i:i+1]), proj.weight[s],
+                                   proj.scales[s], proj.biases[s], transpose=True,
+                                   group_size=64, bits=8)
+
+    single = mx.concatenate([mx.concatenate([tile(i, j) for j in (0, 4096)], axis=1)
+                             for i in range(148)], axis=0).reshape(batch.shape)
+    alternate = original(*a[:3], single, *a[4:], **kw)[1]
+    changed = original(*last, **dict(last_kw, state=alternate))[1]
+    packed = cache[1]
+    mx.eval(batch, single, packed, changed)
+    files = {}
+    for key, state in (("batch", packed), ("single", changed)):
+        raw = np.asarray(state)
+        assert raw.shape == (1, 64, 128, 128) and raw.dtype == np.float32 and np.isfinite(raw).all()
+        data = raw.tobytes()
+        with (dest / (key + ".f32")).open("xb") as f:
+            f.write(data)
+        files[key] = hashlib.sha256(data).hexdigest()
+    x, y = (np.asarray(z.astype(mx.float32)) for z in (batch, single))
+    assert np.isfinite(x).all() and np.isfinite(y).all()
+    mx.synchronize()
+    with (dest / "index.json").open("x") as f:
+        json.dump(dict(layer=0, position=148, total=x.size, unequal=int((x != y).sum()),
+                       max_abs=float(np.max(np.abs(x-y))), files=files), f)
+
+
 def generate(mx, mode, plan, dest, site, pack):
     import numpy as np
     import run_offload
@@ -195,6 +302,8 @@ def generate(mx, mode, plan, dest, site, pack):
         stop_policy.apply(processor, policy)
         terminal = policy["terminal_ids"]
         assert set(terminal) == {154820, 154827, 154829}
+        if mode == "--router-pair":
+            return isolated_gate(model.language_model, mx, np, plan, dest)
         regression = mode == "--regression"
         if regression:
             prompt = plan
@@ -213,7 +322,20 @@ def generate(mx, mode, plan, dest, site, pack):
             rendered = apply_chat_template(processor, config, item["text"], num_images=0, reasoning_effort="low")
             prompt = processor.tokenizer.encode(rendered)
             assert len(prompt) == length
+        # Diagnostic only. Replay the saved reference prefix rather than
+        # feeding predictions back into the next step. There is no grade.
+        probe = not regression and "m63_history" in plan
+        if probe:
+            raw = Path(plan["m63_history"]).read_bytes()
+            assert hashlib.sha256(raw).hexdigest() == "6af4496b49bebb4c39d0e2aab852597dc25c4d1fa0f13956e461c3147837986e"
+            history = json.loads(raw)
+            assert case == history["case"] == 5 and prompt == history["prompt"]
+            assert history["count"] == limit == len(history["tokens"]) == 64
+            assert plan["serving_prefill"] and history["prefill"] == len(prompt)-1 == 148
+            assert not set(terminal).intersection(history["tokens"][:62])
         lm = model.language_model
+        if probe and plan.get('forget_control'):
+            return forget_control(lm, mx, np, prompt, dest)
         rows, steps = {}, {}
         cache = None
         generated, summaries = [], []
@@ -235,16 +357,19 @@ def generate(mx, mode, plan, dest, site, pack):
         for pos in range(prefill, len(prompt)+limit-1):
             if pos == 0 or regression:
                 cache = lm.make_cache()
-            token = prompt[pos] if pos < len(prompt) else generated[-1]
+            token = prompt[pos] if pos < len(prompt) else (
+                history["tokens"][pos-len(prompt)] if probe else generated[-1])
+            full = probe and pos == 210
             begin(pos, 0 if regression else pos)
             location = dest / f"p{pos:04}"
             location.mkdir(mode=0o700)
             result = save_position(mx, np, lm, cache, False, pos, token, location,
-                                   rows, steps, compact=True, states=case == 0)
+                                   rows, steps, compact=not full, states=case == 0,
+                                   prefix_probe=probe and pos in (148, 209))
             if regression or pos >= len(prompt)-1:
                 summaries.append(result)
                 generated.append(result["ids"][0])
-                if not regression and generated[-1] in terminal:
+                if full or (not probe and not regression and generated[-1] in terminal):
                     break
             if (pos+1)%8 == 0:
                 print("packed positions",pos+1,flush=True)
@@ -252,7 +377,8 @@ def generate(mx, mode, plan, dest, site, pack):
         elapsed = time.monotonic_ns()-start
         stats = store.stats()
         assert not stats.get("fill_failures") and not stats.get("poisoned")
-        reason = "regression" if regression else "terminal" if generated[-1] in terminal else "length"
+        reason = ("m63-diagnostic" if probe else "regression" if regression else
+                  "terminal" if generated[-1] in terminal else "length")
         with (dest / "sequence.json").open("x") as f:
             json.dump(dict(case=case, prompt=prompt, count=limit, tokens=generated, top=summaries,
                            reason=reason, elapsed_ns=elapsed, terminal=terminal, prefill=prefill),f,allow_nan=False)
@@ -292,7 +418,7 @@ def capture(mx, parity, tokens, dest, site, pack, sequence):
         save_position(mx, np, lm, cache, parity, pos, token, target, rows, steps)
 
 
-def save_position(mx, np, lm, cache, parity, pos, token, dest, rows, steps, compact=False, states=False):
+def save_position(mx, np, lm, cache, parity, pos, token, dest, rows, steps, compact=False, states=False, prefix_probe=False):
     index = {}
     t = time.monotonic_ns()
     logits = lm(mx.array([[token]], dtype=mx.int32), cache=cache).logits
@@ -336,6 +462,11 @@ def save_position(mx, np, lm, cache, parity, pos, token, dest, rows, steps, comp
         mx.eval(*groups)
         routes = [np.asarray(a).reshape(-1).tolist() for a in groups]
         assert all(len(r) == len(set(r)) == 8 and min(r) >= 0 and max(r)<288 for r in routes)
+        if prefix_probe:
+            for name, group in rows.items():
+                if name.startswith("00.kda."):
+                    mx.eval(*group)
+                    store_row(name, [cpu(x) for x in group])
         if states:
             for name, group in rows.items():
                 if name[3:] in ("kda.conv_state","kda.recurrent_state","mla.latent","mla.indexer"):
@@ -366,6 +497,10 @@ def save_position(mx, np, lm, cache, parity, pos, token, dest, rows, steps, comp
     with (dest / "index.json").open("x") as f:
         json.dump(dict(mode="diagnostic", position=pos, input_id=token, winner=int(winner.item()),
                        elapsed_ns=elapsed, files=index), f, sort_keys=True)
+    row = np.asarray(logits[0, -1, :].astype(mx.float32))
+    best = np.argsort(-row, kind="stable")[:2]
+    assert int(best[0]) == int(winner.item())
+    return dict(ids=best.tolist(), values=row[best].tolist())
 
 
 if __name__ == "__main__":

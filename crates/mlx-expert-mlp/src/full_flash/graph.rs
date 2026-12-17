@@ -320,6 +320,42 @@ fn selected(scores: &[f32], corrected: &[f32], ids: &[usize], k: usize) -> R<(Ve
         min - max,
     ))
 }
+// The isolated diagnostic and the live graph use this identical gate.
+// Corrected scores choose IDs. The weights still use the uncorrected scores.
+struct Route {
+    corrected: Vec<f32>,
+    ids: Vec<usize>,
+    weights: Vec<f32>,
+    gap: f32,
+}
+fn route(p: &mut impl Provider, b: &str, x: &[f32], s: Shape) -> R<Route> {
+    let lg = proj(p, b, "gate", None, x, s.experts)?;
+    let bias = param(p, b, "gate.e_score_correction_bias", s.experts)?;
+    let scores: Vec<_> = lg.into_iter().map(sig).collect();
+    let c: Vec<_> = scores.iter().zip(bias).map(|(a, b)| a + b).collect();
+    finite(&c, "corrected scores")?;
+    let ids = p.partition(&c, s.select)?;
+    let (weights, gap) = selected(&scores, &c, &ids, s.select)?;
+    Ok(Route {
+        corrected: c,
+        ids,
+        weights,
+        gap,
+    })
+}
+
+#[cfg(pulsar_diagnostic)]
+pub fn isolated_router(p: &mut impl Provider, x: &[f32]) -> R<(Vec<f32>, Vec<usize>, Vec<f32>)> {
+    if x.len() != FLASH.d
+        || x.iter()
+            .any(|a| !a.is_finite() || a.to_bits() & 0xffff != 0)
+    {
+        return Err("expected a finite BF16 layer-10 operand".into());
+    }
+    let r = route(p, "language_model.model.layers.10.mlp", x, FLASH)?;
+    Ok((r.corrected, r.ids, r.weights))
+}
+
 fn moe(
     p: &mut impl Provider,
     w: &mut impl Witness,
@@ -330,13 +366,12 @@ fn moe(
 ) -> R<Vec<f32>> {
     #[cfg(pulsar_diagnostic)]
     w.vector(i, "moe.input", x)?;
-    let lg = proj(p, b, "gate", None, x, s.experts)?;
-    let bias = param(p, b, "gate.e_score_correction_bias", s.experts)?;
-    let scores: Vec<_> = lg.into_iter().map(sig).collect();
-    let c: Vec<_> = scores.iter().zip(bias).map(|(a, b)| a + b).collect();
-    finite(&c, "corrected scores")?;
-    let ids = p.partition(&c, s.select)?;
-    let (weights, gap) = selected(&scores, &c, &ids, s.select)?;
+    let Route {
+        corrected: c,
+        ids,
+        weights,
+        gap,
+    } = route(p, b, x, s)?;
     w.vector(i, "moe.corrected", &c)?;
     w.route(i, &ids, &weights, gap)?;
     let mut sum = vec![0.; s.d];
