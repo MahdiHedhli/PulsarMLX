@@ -253,7 +253,7 @@ impl Witness for Audit {
         assert!(self.vectors.insert((i, n.into()), x.into()).is_none());
         Ok(())
     }
-    fn route(&mut self, i: usize, ids: &[usize], weights: &[f32], gap: f32) -> R<()> {
+    fn route(&mut self, i: usize, ids: &[usize], weights: &[f32], gap: f32, _: &[f32]) -> R<()> {
         assert!(gap > 0.);
         self.routes.push((i, ids.into(), weights.into()));
         Ok(())

@@ -17,7 +17,6 @@ extern "C" {
         stream: crate::ffi::mlx_stream,
     ) -> i32;
     fn studio017_limits() -> i32;
-    #[cfg(pulsar_diagnostic)]
     fn mlx_clear_cache() -> i32;
     fn studio017_affine4_checked_v2(
         x: *const u16,
@@ -69,7 +68,6 @@ fn decode(dtype: &str, bytes: &[u8]) -> R<Vec<f32>> {
 }
 // A sequence owns this cache from its first token through final closeout.
 // Keys never cross a model or process. Retain original per-descriptor reads.
-#[cfg(pulsar_diagnostic)]
 #[derive(Default)]
 pub struct RowCache {
     blocks: std::collections::HashMap<(String, Option<usize>, usize), (u64, [Vec<u8>; 3])>,
@@ -77,7 +75,6 @@ pub struct RowCache {
     clock: u64,
     pub times: [u64; 4],
 }
-#[cfg(pulsar_diagnostic)]
 impl RowCache {
     fn project(
         &mut self,
@@ -163,7 +160,6 @@ impl RowCache {
 }
 
 pub struct Metal {
-    #[cfg(pulsar_diagnostic)]
     pub rows: Option<RowCache>,
     src: FlashRows,
     ctx: NativeContext,
@@ -173,7 +169,6 @@ impl Metal {
         let src = FlashRows::new_checked_text(root, snapshot, w).map_err(err)?;
         Self::open_source(src)
     }
-    #[cfg(pulsar_diagnostic)]
     pub fn open_prompt(
         root: &Path,
         snapshot: &str,
@@ -196,7 +191,6 @@ impl Metal {
         Ok(Self {
             src,
             ctx,
-            #[cfg(pulsar_diagnostic)]
             rows: None,
         })
     }
@@ -256,8 +250,7 @@ fn finish_context(
     let peak = native::peak_memory().map_err(err);
     drop(ctx);
     // SAFETY: the linked MLX C ABI takes no arguments. Only release the
-    // diagnostic child's cache, after synchronization and context drop.
-    #[cfg(pulsar_diagnostic)]
+    // current child's cache, after synchronization and context drop.
     let cache_status = unsafe { mlx_clear_cache() };
     native::drain_residual_error("studio017 teardown");
     let (live, freed) = native::handle_census();
@@ -265,7 +258,6 @@ fn finish_context(
     let operation_messages = native::affine_operation_messages();
     let cleanup = native::cleanup_errors();
     let mut errors = Vec::new();
-    #[cfg(pulsar_diagnostic)]
     if cache_status != 0 {
         errors.push(format!("MLX cache clear failed: {cache_status}"));
     }
@@ -356,6 +348,10 @@ unsafe extern "C" fn affine_event(
 }
 
 impl Provider for Metal {
+    fn allow_cutoff_ties(&self) -> bool {
+        // Historical cold qualification never owns a sequence cache.
+        self.rows.is_some() || cfg!(pulsar_diagnostic)
+    }
     fn linear(&mut self, path: &str, g: Option<usize>, x: &[f32]) -> R<Vec<f32>> {
         if path.ends_with(".mlp.gate") {
             if g.is_some() || x.len() != 4096 {
@@ -390,7 +386,6 @@ impl Provider for Metal {
         if x.len() != m.cols || (m.bits == 4) != path.contains(".switch_mlp.") {
             return Err("packed width/recipe".into());
         }
-        #[cfg(pulsar_diagnostic)]
         if let Some(cache) = self.rows.as_mut() {
             return cache.project(&self.src, &self.ctx, &m, path, g, x, true);
         }
@@ -414,7 +409,6 @@ impl Provider for Metal {
     // The serving prefill uses one QMM over the real prompt matrix. Read
     // checked row tiles and concatenate only on the output axis. Do not
     // include decode rows or change the original block layout for them.
-    #[cfg(pulsar_diagnostic)]
     fn prefill_inputs(&mut self, base: &str, rows: &[Vec<f32>]) -> R<Vec<f32>> {
         const D: usize = 4096;
         const N: usize = 24896;
@@ -470,7 +464,6 @@ impl Provider for Metal {
         Ok(result)
     }
 
-    #[cfg(pulsar_diagnostic)]
     fn prefill_gate(&mut self, base: &str, key: &str, input: &[f32], count: usize) -> R<Vec<f32>> {
         const N: usize = 8192;
         const D: usize = 128;
@@ -506,7 +499,6 @@ impl Provider for Metal {
         Ok(y)
     }
 
-    #[cfg(pulsar_diagnostic)]
     fn prefill_key(&mut self, base: &str, h: usize, kv: &[f32]) -> R<Vec<f32>> {
         let path = format!("{base}.embed_q");
         let m = self.src.matrix(&path, Some(h)).map_err(err)?;
@@ -575,11 +567,7 @@ fn oriented_tile(
 ) -> R<Vec<f32>> {
     if !matches!(bits, 4 | 8)
         || n == 0
-        || n > if cfg!(pulsar_diagnostic) {
-            4096
-        } else {
-            MAX_ROWS
-        }
+        || n > 4096
         || cols == 0
         || cols > 24576
         || cols % 64 != 0

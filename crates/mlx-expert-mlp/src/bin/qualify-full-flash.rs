@@ -1,5 +1,8 @@
 //! Cold one-token qualification. Production entry is usable only by the live supervised child.
-#[cfg(all(pulsar_native_mlx, not(test)))]
+#[cfg(all(pulsar_native_mlx, not(test), pulsar_diagnostic))]
+#[path = "../full_flash/sequence.rs"]
+mod child;
+#[cfg(all(pulsar_native_mlx, not(test), not(pulsar_diagnostic)))]
 #[path = "../full_flash/child.rs"]
 mod child;
 #[cfg(all(pulsar_native_mlx, not(test)))]

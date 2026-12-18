@@ -4,6 +4,9 @@
 //! Packed matmuls, the router projection and original argpartition are provider operations.
 pub type R<T> = Result<T, String>;
 pub trait Provider {
+    fn allow_cutoff_ties(&self) -> bool {
+        false
+    }
     /// Real affine module (without ".weight"). group selects expert/head on axis 0.
     /// Packed projection input and result are represented BF16. Unpacked .mlp.gate is F32.
     fn linear(&mut self, path: &str, group: Option<usize>, x: &[f32]) -> R<Vec<f32>>;
@@ -12,12 +15,10 @@ pub trait Provider {
     /// One dequantized row of the untied embedding module, returned as represented BF16.
     fn embedding(&mut self, path: &str, token: usize) -> R<Vec<f32>>;
     /// Prompt rows only. Each output row is Q, K, V, forget A, gate A, beta.
-    #[cfg(pulsar_diagnostic)]
     fn prefill_inputs(&mut self, _base: &str, _rows: &[Vec<f32>]) -> R<Vec<f32>> {
         Err("batched KDA projection unavailable".into())
     }
     /// Second forget or output-gate projection over all real prefill rows, before recurrence.
-    #[cfg(pulsar_diagnostic)]
     fn prefill_gate(
         &mut self,
         _base: &str,
@@ -28,7 +29,6 @@ pub trait Provider {
         Err("batched KDA gate projection unavailable".into())
     }
     /// Serving prefill uses the same head matrix with the opposite orientation.
-    #[cfg(pulsar_diagnostic)]
     fn prefill_key(&mut self, _base: &str, _head: usize, _kv: &[f32]) -> R<Vec<f32>> {
         Err("prefill K projection unavailable".into())
     }
@@ -39,7 +39,14 @@ pub trait Witness {
     /// The witness sink can hash raw F32 lanes or capture them under its own fixed budget.
     /// Errors, including cancellation, propagate before the next operation.
     fn vector(&mut self, layer: usize, name: &str, x: &[f32]) -> R<()>;
-    fn route(&mut self, layer: usize, ids: &[usize], weights: &[f32], cutoff_gap: f32) -> R<()>;
+    fn route(
+        &mut self,
+        layer: usize,
+        ids: &[usize],
+        weights: &[f32],
+        cutoff_gap: f32,
+        corrected: &[f32],
+    ) -> R<()>;
 }
 #[derive(Copy, Clone)]
 struct Shape {
@@ -317,10 +324,8 @@ fn selected(scores: &[f32], corrected: &[f32], ids: &[usize], k: usize) -> R<(Ve
     }
     // D-C consumes the provider's actual top-k, including its choice on an
     // exact tie. Only the historical path requires unique membership.
-    if min < max || (min == max && !cfg!(pulsar_diagnostic)) {
-        return Err(format!(
-            "ambiguous or wrong route membership: {min} <= {max}"
-        ));
+    if min < max {
+        return Err(format!("wrong route membership: {min} < {max}"));
     }
     let den = ids.iter().map(|i| scores[*i]).sum::<f32>();
     if !den.is_finite() || den <= 0. {
@@ -333,11 +338,17 @@ fn selected(scores: &[f32], corrected: &[f32], ids: &[usize], k: usize) -> R<(Ve
 }
 // The isolated diagnostic and the live graph use this identical gate.
 // Corrected scores choose IDs. The weights still use the uncorrected scores.
-struct Route {
+pub(crate) struct Route {
     corrected: Vec<f32>,
     ids: Vec<usize>,
     weights: Vec<f32>,
     gap: f32,
+}
+impl Route {
+    pub(crate) fn record(&self, w: &mut impl Witness, layer: usize) -> R<()> {
+        w.vector(layer, "moe.corrected", &self.corrected)?;
+        w.route(layer, &self.ids, &self.weights, self.gap, &self.corrected)
+    }
 }
 fn route(p: &mut impl Provider, b: &str, x: &[f32], s: Shape) -> R<Route> {
     let lg = proj(p, b, "gate", None, x, s.experts)?;
@@ -345,8 +356,20 @@ fn route(p: &mut impl Provider, b: &str, x: &[f32], s: Shape) -> R<Route> {
     let scores: Vec<_> = lg.into_iter().map(sig).collect();
     let c: Vec<_> = scores.iter().zip(bias).map(|(a, b)| a + b).collect();
     finite(&c, "corrected scores")?;
-    let ids = p.partition(&c, s.select)?;
-    let (weights, gap) = selected(&scores, &c, &ids, s.select)?;
+    select_route(p, &scores, c, s.select)
+}
+
+pub(crate) fn select_route(
+    p: &mut impl Provider,
+    scores: &[f32],
+    c: Vec<f32>,
+    k: usize,
+) -> R<Route> {
+    let ids = p.partition(&c, k)?;
+    let (weights, gap) = selected(scores, &c, &ids, k)?;
+    if gap == 0. && !p.allow_cutoff_ties() {
+        return Err("ambiguous historical route membership".into());
+    }
     Ok(Route {
         corrected: c,
         ids,
@@ -375,16 +398,10 @@ fn moe(
     x: &[f32],
     s: Shape,
 ) -> R<Vec<f32>> {
-    #[cfg(pulsar_diagnostic)]
     w.vector(i, "moe.input", x)?;
-    let Route {
-        corrected: c,
-        ids,
-        weights,
-        gap,
-    } = route(p, b, x, s)?;
-    w.vector(i, "moe.corrected", &c)?;
-    w.route(i, &ids, &weights, gap)?;
+    let route = route(p, b, x, s)?;
+    route.record(w, i)?;
+    let Route { ids, weights, .. } = route;
     let mut sum = vec![0.; s.d];
     for (&id, &coeff) in ids.iter().zip(&weights) {
         let y = mlp(p, &format!("{b}.switch_mlp"), Some(id), x, s.expert_ff)?;
@@ -453,22 +470,18 @@ struct LayerCache {
     state: Vec<f32>,
     latent: Vec<f32>,
     indexer: Vec<f32>,
-    #[cfg(pulsar_diagnostic)]
     prefill: usize,
-    #[cfg(pulsar_diagnostic)]
     heads: Vec<(Vec<f32>, Vec<f32>)>,
 }
 
 #[derive(Default)]
 pub struct DecodeState {
     layers: Vec<LayerCache>,
-    #[cfg(pulsar_diagnostic)]
     prefill: usize,
     position: usize,
     failed: bool,
 }
 
-#[cfg(pulsar_diagnostic)]
 impl DecodeState {
     pub fn serving(prefill: usize) -> Self {
         Self {
@@ -478,7 +491,6 @@ impl DecodeState {
     }
 }
 
-#[cfg(pulsar_diagnostic)]
 pub const KDA_INPUTS: [&str; 6] = [
     "q_proj",
     "k_proj",
@@ -673,7 +685,6 @@ fn mla(
     // For the batched part of the serving prompt, the reference projects
     // both K and V before attention. Advance causally one row at a time.
     // Each head retains only the visible prefix. Keep the latent for decode.
-    #[cfg(pulsar_diagnostic)]
     if cache.offset <= cache.prefill {
         if cache.offset == 1 {
             cache.heads.resize_with(s.sparse_h, Default::default);
@@ -739,7 +750,6 @@ fn advance(
         .ok_or_else(|| "missing decode row".into())
 }
 
-#[cfg(pulsar_diagnostic)]
 pub fn prefill(
     p: &mut impl Provider,
     sinks: &mut [impl Witness],
@@ -777,7 +787,6 @@ fn advance_rows(
     state.failed = true;
     if state.position == 0 {
         state.layers.resize_with(s.layers, LayerCache::default);
-        #[cfg(pulsar_diagnostic)]
         for c in &mut state.layers {
             c.prefill = state.prefill;
         }
@@ -814,7 +823,6 @@ fn advance_rows(
             mixes.push(a);
         }
         let width = 3 * s.kda_d * s.kda_h + 2 * s.kda_d + s.kda_h;
-        #[cfg(pulsar_diagnostic)]
         let fused = if count > 1 && i % 4 != 3 {
             let z = exact(p.prefill_inputs(&att, &inputs)?, count * width, "fused KDA")?;
             let z = bvec(z, "fused KDA")?;
@@ -836,8 +844,6 @@ fn advance_rows(
         } else {
             None
         };
-        #[cfg(not(pulsar_diagnostic))]
-        let fused: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
         for j in 0..count {
             let w = &mut sinks[j];
             let a = &mixes[j];
@@ -870,7 +876,6 @@ fn advance_rows(
             *x = expand(x, &branch, &m)?;
             w.vector(i, "layer.streams", x)?;
         }
-        #[cfg(pulsar_diagnostic)]
         if count > 1 {
             println!("prefill layer {i} complete");
         }
@@ -916,17 +921,15 @@ mod tests {
         assert!(selected(&raw, &corrected, &[1, 2], 2).is_err());
     }
     #[test]
-    fn tied_cutoff_keeps_the_provider_choice_only_in_diagnostics() {
+    fn tied_cutoff_keeps_the_provider_choice() {
         let raw = [0.1, 0.8, 0.4, 0.2];
         let corrected = [0.9, 0.8, 0.8, 0.1];
         for id in [1, 2] {
             let result = selected(&raw, &corrected, &[id, 0], 2);
-            if cfg!(pulsar_diagnostic) {
+            {
                 let (w, gap) = result.unwrap();
                 assert_eq!(gap, 0.);
                 assert_eq!(w[0], raw[id] / (raw[id] + raw[0]) * 2.5);
-            } else {
-                assert!(result.is_err());
             }
         }
         assert!(selected(&raw, &corrected, &[1, 2], 2).is_err());
@@ -1137,7 +1140,6 @@ mod tests {
                 .map(|j| bf(x[j % x.len()] * (1. + (axis.unwrap_or(0) + j % 3) as f32 / 8.)))
                 .collect())
         }
-        #[cfg(pulsar_diagnostic)]
         fn prefill_inputs(&mut self, b: &str, rows: &[Vec<f32>]) -> R<Vec<f32>> {
             let mut out = Vec::new();
             for x in rows {
@@ -1150,7 +1152,6 @@ mod tests {
             }
             Ok(out)
         }
-        #[cfg(pulsar_diagnostic)]
         fn prefill_gate(&mut self, b: &str, key: &str, fa: &[f32], count: usize) -> R<Vec<f32>> {
             assert_eq!(fa.len(), count * SMALL.kda_d);
             assert!(matches!(key, "g_b_proj" | "forget_gate.f_b_proj"));
@@ -1162,7 +1163,6 @@ mod tests {
             }
             Ok(out)
         }
-        #[cfg(pulsar_diagnostic)]
         fn prefill_key(&mut self, b: &str, h: usize, kv: &[f32]) -> R<Vec<f32>> {
             assert_eq!(kv.len(), SMALL.latent);
             self.loads.push((format!("{b}.expanded_k"), Some(h)));
@@ -1192,7 +1192,7 @@ mod tests {
             }
             Ok(())
         }
-        fn route(&mut self, i: usize, ids: &[usize], w: &[f32], gap: f32) -> R<()> {
+        fn route(&mut self, i: usize, ids: &[usize], w: &[f32], gap: f32, _: &[f32]) -> R<()> {
             assert!((w.iter().sum::<f32>() - 2.5).abs() < 1e-5 && gap > 0.);
             self.routes.push((i, ids.to_vec()));
             Ok(())
@@ -1210,7 +1210,6 @@ mod tests {
         );
         assert!(attend(&[1.], &[0.], &[], 4).is_err());
     }
-    #[cfg(pulsar_diagnostic)]
     #[test]
     fn prompt_batch_keeps_chronological_states_and_decode() {
         let tokens = [1, 4, 3];
@@ -1255,7 +1254,6 @@ mod tests {
             .contains("fused KDA"));
         assert!(fresh.failed);
     }
-    #[cfg(pulsar_diagnostic)]
     #[test]
     fn batched_prefill_expands_only_the_prompt_then_uses_latent_history() {
         for n in [0, 1, 3] {

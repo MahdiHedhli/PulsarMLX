@@ -49,7 +49,7 @@ void studio017_affine4_release_quiesced(void *payload, event_fn event) {
     free(payload);
 }
 
-#ifdef PULSAR_DIAGNOSTIC
+#if defined(PULSAR_GLM_SEQUENCE) || defined(PULSAR_DIAGNOSTIC)
 #define ROW_LIMIT 4096
 #else
 #define ROW_LIMIT 64
