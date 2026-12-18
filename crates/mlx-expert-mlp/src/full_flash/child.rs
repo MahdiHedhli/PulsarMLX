@@ -64,6 +64,11 @@ impl Sink {
 }
 impl graph::Witness for Sink {
     fn vector(&mut self, l: usize, n: &str, x: &[f32]) -> R<()> {
+        // Pre-router values belong to sequence probes only. Keep the cold
+        // qualification child's original witness inventory unchanged.
+        if n == "moe.input" {
+            return Ok(());
+        }
         self.floats(&format!("{l:02}.{n}.f32"), x)
     }
     fn route(&mut self, l: usize, ids: &[usize], w: &[f32], gap: f32, _: &[f32]) -> R<()> {
