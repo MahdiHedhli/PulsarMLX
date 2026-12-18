@@ -1,4 +1,4 @@
-//! GLM-5.3-Flash mixed-4/8 text-only graph. Prompt prefill and incremental short-context decode.
+//! GLM-5.3-Flash mixed-4/8 text-only graph. Prompt prefill and incremental causal decode.
 //! No reference, expected ID/logits, route override, or sampling input.
 //! Backend tensors use f32 buffers to carry represented bf16/F32 checkpoint values on the host.
 //! Packed matmuls, the router projection and original argpartition are provider operations.
@@ -487,6 +487,11 @@ pub struct DecodeState {
 }
 
 impl DecodeState {
+    /// Discard every layer and partial pool, including a dirty append.
+    pub fn reset(&mut self) {
+        *self = Self::serving(self.prefill);
+    }
+
     pub fn serving(prefill: usize) -> Self {
         Self {
             prefill: if prefill > 1 { prefill } else { 0 },
@@ -795,6 +800,20 @@ fn advance(
         .ok_or_else(|| "missing decode row".into())
 }
 
+/// Append only to the declared multirow part of prefill. Once decoding has
+/// begun, the expanded K/Vs are gone and appending a batch is invalid.
+pub fn append(
+    p: &mut impl Provider,
+    sinks: &mut [impl Witness],
+    tokens: &[usize],
+    state: &mut DecodeState,
+) -> R<Vec<(Vec<f32>, usize)>> {
+    if tokens.len() < 2 || state.position + tokens.len() > state.prefill {
+        return Err("outside serving prefill".into());
+    }
+    advance_rows(p, sinks, tokens, FLASH, state)
+}
+
 pub fn prefill(
     p: &mut impl Provider,
     sinks: &mut [impl Witness],
@@ -821,13 +840,11 @@ fn advance_rows(
     state: &mut DecodeState,
 ) -> R<Vec<(Vec<f32>, usize)>> {
     let count = tokens.len();
-    if state.failed
-        || count == 0
-        || count != sinks.len()
-        || count > 255
-        || state.position > 2048 - count
-    {
-        return Err("invalid decode state or outside short-context bypass".into());
+    if state.failed {
+        return Err("reset required after interrupted append".into());
+    }
+    if count == 0 || count != sinks.len() || count > 255 || state.position > 2800 - count {
+        return Err("invalid decode state or context length".into());
     }
     state.failed = true;
     if state.position == 0 {
@@ -1252,6 +1269,56 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn warm_append_cancel_poisons_until_reset() {
+        let mut p = Tiny::default();
+        let mut state = DecodeState::serving(4);
+        let pair = || [Audit::default(), Audit::default()];
+        let mut clean = pair();
+        let first = advance_rows(&mut p, &mut clean, &[1, 4], SMALL, &mut state).unwrap();
+        let mut interrupted = pair();
+        interrupted[0].stop = true;
+        assert_eq!(
+            advance_rows(&mut p, &mut interrupted, &[3, 5], SMALL, &mut state).unwrap_err(),
+            "cancelled"
+        );
+        assert_eq!(state.layers[0].offset, 4);
+        assert_eq!(state.layers[2].offset, 2);
+        assert!(advance(&mut p, &mut Audit::default(), 3, SMALL, &mut state).is_err());
+        assert!(advance_rows(&mut p, &mut pair(), &[3, 5], SMALL, &mut state).is_err());
+        state.reset();
+        assert!(state.layers.is_empty());
+        let mut repeated = pair();
+        assert_eq!(
+            first,
+            advance_rows(&mut p, &mut repeated, &[1, 4], SMALL, &mut state).unwrap()
+        );
+        for (x, y) in clean.iter().zip(repeated.iter()) {
+            assert_eq!(x.obs, y.obs);
+            assert_eq!(x.routes, y.routes);
+        }
+        let actual = advance_rows(&mut p, &mut pair(), &[3, 5], SMALL, &mut state).unwrap();
+        let mut whole = DecodeState::serving(4);
+        let expected = advance_rows(
+            &mut p,
+            &mut [
+                Audit::default(),
+                Audit::default(),
+                Audit::default(),
+                Audit::default(),
+            ],
+            &[1, 4, 3, 5],
+            SMALL,
+            &mut whole,
+        )
+        .unwrap();
+        assert_eq!(actual, expected[2..]);
+        assert!(state
+            .layers
+            .iter()
+            .all(|l| l.offset == 4 && l.heads.is_empty()));
+    }
+
     #[test]
     fn attention_keeps_the_original_scale_and_layout() {
         assert_eq!(
