@@ -532,32 +532,26 @@ impl Provider for Metal {
         Ok(result)
     }
 
-    fn prefill_linear(
-        &mut self,
-        base: &str,
-        key: &str,
-        input: &[f32],
-        count: usize,
-    ) -> R<Vec<f32>> {
-        let (n, d) = match key {
-            "g_b_proj" | "forget_gate.f_b_proj" => (8192, 128),
-            "o_proj" => (4096, 8192),
-            _ => return Err("unexpected KDA prefill projection".into()),
-        };
-        if !(2..=255).contains(&count) || input.len() != count * d {
-            return Err("KDA prefill input geometry".into());
+    fn prefill_gate(&mut self, base: &str, key: &str, input: &[f32], count: usize) -> R<Vec<f32>> {
+        const N: usize = 8192;
+        const D: usize = 128;
+        if !matches!(key, "g_b_proj" | "forget_gate.f_b_proj")
+            || !(2..=255).contains(&count)
+            || input.len() != count * D
+        {
+            return Err("gate prefill input geometry".into());
         }
         let started = std::time::Instant::now();
         let path = format!("{base}.{key}");
         let m = self.src.matrix(&path, None).map_err(err)?;
-        if (m.rows, m.cols, m.bits) != (n, d, 8) {
-            return Err("KDA prefill matrix geometry".into());
+        if (m.rows, m.cols, m.bits) != (N, D, 8) {
+            return Err("gate prefill matrix geometry".into());
         }
         let mut blocks = [Vec::new(), Vec::new(), Vec::new()];
-        for off in (0..n).step_by(MAX_ROWS) {
+        for off in (0..N).step_by(MAX_ROWS) {
             let tile = self
                 .src
-                .tile(&m, off, (n - off).min(MAX_ROWS))
+                .tile(&m, off, (N - off).min(MAX_ROWS))
                 .map_err(err)?;
             for (dest, src) in blocks.iter_mut().zip(tile) {
                 dest.extend_from_slice(&src);
@@ -567,9 +561,9 @@ impl Provider for Metal {
         let ready = std::time::Instant::now();
         let y = native_tile(
             &self.ctx,
-            d,
+            D,
             8,
-            n,
+            N,
             &pw,
             &sc,
             &bi,
@@ -754,7 +748,7 @@ fn native_tile(
     if batch == 0
         || batch > 255
         || (batch > 1
-            && (!matches!((n, cols), (24896, 4096) | (8192, 128) | (4096, 8192))
+            && (!matches!((n, cols), (24896, 4096) | (8192, 128))
                 || bits != 8
                 || !transpose
                 || x.is_none()))
