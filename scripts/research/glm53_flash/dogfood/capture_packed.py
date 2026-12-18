@@ -539,6 +539,8 @@ def capture_context(lm, store, mx, np, prompt, dest, terminal):
     mx.synchronize()
     stats = store.stats()
     assert not stats.get("fill_failures") and not stats.get("poisoned")
+    assert store.prefill_mode == "stream" and stats["stream_waves"] > 0
+    print("context streaming", store.capacity, stats["stream_waves"], flush=True)
     with (dest / "context.json").open("x") as f:
         json.dump(dict(prompt=prompt, forced=forced, ends=ENDS, heads=HEADS, input_sha256=CONTEXT_HASH),
                   f, allow_nan=False)
@@ -557,7 +559,10 @@ def generate(mx, mode, plan, dest, site, pack):
         assert hashlib.sha256(Path(mod.__file__).read_bytes()).hexdigest() == expected
     model, processor, config, store, eager = run_offload.load_offloaded(
         pack, 60., lazy=True, store_policy="slot", warm_start=False, wire=False,
-        coalesce_gap_experts=0, write_mode="per-expert")
+        coalesce_gap_experts=0, write_mode="per-expert",
+        # Transient expert stacks for multirow long-prefill waves only.
+        # Preserve slot capacity, wave boundaries, precision and decode.
+        prefill_mode="stream" if mode == "--context" else "store")
     try:
         assert store.num_experts == 288 and eager == 42
         policy = stop_policy.build(pack, processor.tokenizer, version="glm5-eos-v1")
