@@ -21,15 +21,15 @@ pub trait Provider {
     fn prefill_inputs(&mut self, _base: &str, _rows: &[Vec<f32>]) -> R<Vec<f32>> {
         Err("batched KDA projection unavailable".into())
     }
-    /// Second forget or output-gate projection over all real prefill rows, before recurrence.
-    fn prefill_gate(
+    /// KDA gates before recurrence and output after all chronological updates.
+    fn prefill_linear(
         &mut self,
         _base: &str,
         _key: &str,
         _input: &[f32],
         _count: usize,
     ) -> R<Vec<f32>> {
-        Err("batched KDA gate projection unavailable".into())
+        Err("batched KDA projection unavailable".into())
     }
     /// One dense FFN projection over all rows of the actual append.
     fn prefill_dense(
@@ -560,7 +560,7 @@ pub const KDA_INPUTS: [&str; 6] = [
     "b_proj",
 ];
 
-fn kda(
+fn kda_before_output(
     fused: Option<(&[f32], &[f32], &[f32])>,
     p: &mut impl Provider,
     w: &mut impl Witness,
@@ -672,7 +672,7 @@ fn kda(
     w.vector(i, "kda.qkv_beta", &qkvb)?;
     w.vector(i, "kda.decay", &used_decay)?;
     w.vector(i, "state.offset", &[cache.offset as f32])?;
-    proj(p, b, "o_proj", None, &out, s.d)
+    Ok(out)
 }
 fn attend(qh: &[f32], keys: &[f32], values: &[f32], scale_dim: usize) -> R<Vec<f32>> {
     if qh.is_empty()
@@ -936,7 +936,7 @@ fn advance_rows(
             mixes.push(a);
         }
         let width = 3 * s.kda_d * s.kda_h + 2 * s.kda_d + s.kda_h;
-        let fused = if count > 1 && i % 4 != 3 {
+        let projected = if count > 1 && i % 4 != 3 {
             let z = exact(p.prefill_inputs(&att, &inputs)?, count * width, "fused KDA")?;
             let z = bvec(z, "fused KDA")?;
             // Preserve both independent second projection shapes before
@@ -948,12 +948,35 @@ fn advance_rows(
                 for row in z.chunks_exact(width) {
                     a.extend_from_slice(&row[start..start + s.kda_d]);
                 }
-                let out = p.prefill_gate(&att, key, &a, count)?;
+                let out = p.prefill_linear(&att, key, &a, count)?;
                 bvec(exact(out, count * n, key)?, key)
             };
             let f = project("forget_gate.f_b_proj", 0)?;
             let gate = project("g_b_proj", 1)?;
-            Some((z, f, gate))
+            // The recurrent updates remain strictly chronological. Only
+            // after all rows exist, apply the same full output matrix as
+            // packed prefill. Never include a teacher continuation here.
+            let mut rows = Vec::with_capacity(count * n);
+            for j in 0..count {
+                let row = (
+                    &z[j * width..(j + 1) * width],
+                    &f[j * n..(j + 1) * n],
+                    &gate[j * n..(j + 1) * n],
+                );
+                rows.extend(kda_before_output(
+                    Some(row),
+                    p,
+                    &mut sinks[j],
+                    i,
+                    &att,
+                    &inputs[j],
+                    &mut state.layers[i],
+                    s,
+                )?);
+            }
+            finite(&rows, "KDA output operand")?;
+            let y = p.prefill_linear(&att, "o_proj", &rows, count)?;
+            Some(bvec(exact(y, count * s.d, "KDA output")?, "KDA output")?)
         } else {
             None
         };
@@ -976,16 +999,11 @@ fn advance_rows(
                     s,
                     state.position + count,
                 )?
+            } else if let Some(rows) = &projected {
+                rows[j * s.d..(j + 1) * s.d].to_vec()
             } else {
-                let row = fused.as_ref().map(|(v, a, gate)| {
-                    let n = s.kda_d * s.kda_h;
-                    (
-                        &v[j * width..(j + 1) * width],
-                        &a[j * n..(j + 1) * n],
-                        &gate[j * n..(j + 1) * n],
-                    )
-                });
-                kda(row, p, w, i, &att, y, &mut state.layers[i], s)?
+                let out = kda_before_output(None, p, w, i, &att, y, &mut state.layers[i], s)?;
+                proj(p, &att, "o_proj", None, &out, s.d)?
             };
             w.vector(i, "attention.output", &branch)?;
             *x = expand(x, &branch, a)?;
@@ -1317,13 +1335,16 @@ mod tests {
             }
             Ok(out)
         }
-        fn prefill_gate(&mut self, b: &str, key: &str, fa: &[f32], count: usize) -> R<Vec<f32>> {
-            assert_eq!(fa.len(), count * SMALL.kda_d);
-            assert!(matches!(key, "g_b_proj" | "forget_gate.f_b_proj"));
-            self.loads
-                .push((format!("{b}.{key}.batch_gate"), Some(count)));
+        fn prefill_linear(&mut self, b: &str, key: &str, fa: &[f32], count: usize) -> R<Vec<f32>> {
+            let (cols, stage) = match key {
+                "g_b_proj" | "forget_gate.f_b_proj" => (SMALL.kda_d, "batch_gate"),
+                "o_proj" => (SMALL.kda_h * SMALL.kda_d, "batch_output"),
+                _ => panic!("unexpected matrix"),
+            };
+            assert_eq!(fa.len(), count * cols);
+            self.loads.push((format!("{b}.{key}.{stage}"), Some(count)));
             let mut out = Vec::new();
-            for v in fa.chunks_exact(SMALL.kda_d) {
+            for v in fa.chunks_exact(cols) {
                 out.extend(self.linear(&format!("{b}.{key}"), None, v)?);
             }
             Ok(out)
@@ -1459,6 +1480,13 @@ mod tests {
             calls,
             vec![Some(tokens.len()); 2 * (0..SMALL.layers).filter(|i| i % 4 != 3).count()]
         );
+        let outputs: Vec<_> = p
+            .loads
+            .iter()
+            .filter(|(k, _)| k.ends_with(".batch_output"))
+            .map(|(_, n)| *n)
+            .collect();
+        assert_eq!(outputs, vec![Some(tokens.len()); calls.len() / 2]);
         let dense: Vec<_> = p
             .loads
             .iter()
@@ -1483,10 +1511,9 @@ mod tests {
             advance(&mut p, &mut y, 5, SMALL, &mut serial).unwrap()
         );
         assert_eq!(x.obs, y.obs);
-        assert!(!p
-            .loads
-            .iter()
-            .any(|(k, _)| k.ends_with(".batch_gate") || k.ends_with(".batch_dense")));
+        assert!(!p.loads.iter().any(|(k, _)| k.ends_with(".batch_gate")
+            || k.ends_with(".batch_output")
+            || k.ends_with(".batch_dense")));
         let mut fresh = DecodeState::serving(3);
         p.bad = true;
         let mut sinks = [Audit::default(), Audit::default(), Audit::default()];

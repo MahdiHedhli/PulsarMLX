@@ -588,11 +588,19 @@ impl Provider for Metal {
         Ok(result)
     }
 
-    fn prefill_gate(&mut self, base: &str, key: &str, input: &[f32], count: usize) -> R<Vec<f32>> {
-        if !matches!(key, "g_b_proj" | "forget_gate.f_b_proj") {
-            return Err("unknown prefill gate".into());
-        }
-        self.project_prompt(base, key, input, count, 128, 8192)
+    fn prefill_linear(
+        &mut self,
+        base: &str,
+        key: &str,
+        input: &[f32],
+        count: usize,
+    ) -> R<Vec<f32>> {
+        let (d, n) = match key {
+            "g_b_proj" | "forget_gate.f_b_proj" => (128, 8192),
+            "o_proj" => (8192, 4096),
+            _ => return Err("unexpected KDA prefill projection".into()),
+        };
+        self.project_prompt(base, key, input, count, d, n)
     }
     fn prefill_dense(&mut self, base: &str, key: &str, input: &[f32], count: usize) -> R<Vec<f32>> {
         if !base.ends_with(".mlp") {
@@ -773,7 +781,7 @@ fn native_tile(
         || (batch > 1
             && (!matches!(
                 (n, cols),
-                (24896, 4096) | (8192, 128) | (12288, 4096) | (4096, 12288)
+                (24896, 4096) | (8192, 128) | (4096, 8192) | (12288, 4096) | (4096, 12288)
             ) || bits != 8
                 || !transpose
                 || x.is_none()))
