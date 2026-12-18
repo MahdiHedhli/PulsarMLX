@@ -194,7 +194,11 @@ fn norm(p: &mut impl Provider, base: &str, key: &str, x: &[f32]) -> R<Vec<f32>> 
     Ok(y)
 }
 fn normalized_l2(x: &mut [f32], scale: f32) {
-    let inv = (dot(x, x) + 1e-6).sqrt().recip();
+    // This is the KDA Q/K reduction, not weighted RMSNorm. On BF16
+    // inputs the individual squared products are exact in F32. Accumulate
+    // contiguous quads, then adjacent lanes, and round rsqrt once to F32.
+    let sum = delta_dot(x, x) + 1e-6;
+    let inv = f64::from(sum).sqrt().recip() as f32;
     for a in x {
         *a = bf((*a * inv) * scale)
     }
@@ -1052,6 +1056,20 @@ mod tests {
         assert!(selected(&raw, &corrected, &[0, 3], 2).is_err());
         assert!(selected(&raw, &corrected, &[0, 0], 2).is_err());
     }
+    #[test]
+    fn kda_l2_uses_adjacent_quads_and_one_inverse_rounding() {
+        let mut x: Vec<f32> = (0i32..128)
+            .map(|j| ((j * 107 + 172) % 251 - 125) as f32 * 2f32.powi((-j).rem_euclid(12) - 8))
+            .collect();
+        assert_eq!(x[69], -3.125);
+        let separated = (delta_dot(&x, &x) + 1e-6).sqrt().recip();
+        let strided = f64::from(dot(&x, &x) + 1e-6).sqrt().recip() as f32;
+        assert_eq!(bf(x[69] * separated), -184.0 / 131072.0);
+        assert_eq!(bf(x[69] * strided), -184.0 / 131072.0);
+        normalized_l2(&mut x, 1.0);
+        assert_eq!(x[69], -183.0 / 131072.0);
+    }
+
     #[test]
     fn delta_dot_uses_contiguous_quads_then_adjacent_pairs() {
         let ones = [1.; 128];
