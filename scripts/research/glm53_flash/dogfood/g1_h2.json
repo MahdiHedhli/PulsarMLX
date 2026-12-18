@@ -1,0 +1,63 @@
+{
+  "scope": "D-B G1 first greedy token, 2026-12-15 ET",
+  "checkpoint": "d43ea8b407ce4e9c25e6ac9baec3feab70d9f5f3",
+  "source": "b1e64147916eebb7954a73d1dbed24c64ffef7b8",
+  "candidate": "H2. H1 plus BF16 intermediate sigmoid rounding. Fresh cold Rust and packed MLX on every input. No diagnostic or H1 rows reused.",
+  "input": "Exactly one vocabulary ID, position zero, no special tokens or chat template. Validate literal encodings without special tokens.",
+  "primary": [
+    [
+      "Hello",
+      9703
+    ],
+    [
+      "The",
+      785
+    ],
+    [
+      "Why",
+      10229
+    ],
+    [
+      "Paris",
+      59190
+    ],
+    [
+      "1",
+      16
+    ],
+    [
+      "def",
+      750
+    ],
+    [
+      "True",
+      2514
+    ],
+    [
+      "!",
+      0
+    ]
+  ],
+  "reserve": [
+    [
+      "Cat",
+      26715
+    ],
+    [
+      "import",
+      474
+    ],
+    [
+      "Yes",
+      9450
+    ],
+    [
+      "Blue",
+      10326
+    ]
+  ],
+  "criteria": "All eight eligible greedy IDs must match. Stable first maximum. Replace only when packed first-minus-second distance is less than two BF16 steps, using reserves in declared order. Exhaustion leaves G1 incomplete. Report Rust minus packed at both packed top IDs and both Rust top IDs. No all-logit gate.",
+  "candidate_sha256": "fffd141d01356b03fa3842032c387c55f5112fd8f74391722160377c4c08a9ea",
+  "previous_plan_sha256": "eb6e10974935ab77ace82974f0983b6c72ea239f85f2296911a3a368cdc35d55",
+  "physical_free_floor_GiB": 12
+}

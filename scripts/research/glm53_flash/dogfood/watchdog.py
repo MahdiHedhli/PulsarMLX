@@ -1,141 +1,213 @@
 #!/usr/bin/env python3
-"""Independent memory-pressure watchdog for a full-checkpoint run (unpruned-fidelity session, G35).
+"""GLM memory policy, 2026-12-15. The owner samples before spawning its child.
 
-A separate lightweight process (stdlib only, no MLX) samples `vm_stat` and `sysctl vm.swapusage` every `--interval`
-seconds and terminates ONE verified target process at the first of these triggers, all frozen before the model loads:
-  * compressor growth: pages occupied by the compressor grew by more than --comp-gib over the rolling --window seconds;
-  * swap growth: swap used grew by more than --swap-mib over the rolling window (macOS 26 swaps after compressing);
-  * critical pressure: `memory_pressure` reports a free percentage below --min-free-pct (an earlier signal);
-  * headroom: the host's projected headroom (memsize - anonymous/wired/compressed footprint of everything else -
-    the admitted working-set ceiling) is checked ONCE at start and must be at least --headroom-gib.
-Termination is graceful only: SIGTERM to the target, wait --grace seconds; if it is still alive the host is marked
-NEEDS_OPERATOR in the status file and nothing else is done (never kill -9 a process wiring 100 GB - graph 27 lesson).
-The status file is rewritten every sample; the trigger record is appended to the log. A synthetic feed (--synthetic
-FILE: a JSON list of samples) drives the same decision path without touching the host, for validation before use.
+The existing Studio supervisor calls admission() and observe() and owns the
+wall watchdog, launch, wait and group cleanup. The CLI accepts the same
+synthetic feed or watches a caller-verified child. Available bytes are telemetry.
 """
 import argparse
 import json
 import os
+import re
 import signal
+import struct
 import subprocess
 import sys
 import time
 
-PAGE = 16384
+GIB = 1 << 30
+
+
+G2_STALL_SECONDS = 600
+
+
+def prompt_seconds(positions, seconds_per_position):
+    """All prompt forwards plus generated positions, counting the shared first logit once."""
+    import math
+    if positions < 1 or not math.isfinite(seconds_per_position) or seconds_per_position <= 0:
+        raise ValueError("invalid prompt duration inputs")
+    return max(1800., 2 * positions * seconds_per_position)
+
+
+def check_progress(now, last_progress, previous, stdout, position_count, packed):
+    """Used inside the existing census callback. Wall and memory checks remain independent."""
+    marker = (len(stdout), position_count)
+    if marker != previous:
+        last_progress = now
+    prefill = (packed and b"serving prefill start " in stdout
+               and b"prefill populated " not in stdout and not position_count)
+    if not prefill and now - last_progress >= G2_STALL_SECONDS:
+        raise RuntimeError("no forward progress for 600 seconds")
+    return last_progress, marker
 
 
 def read_vm_stat():
-    out = subprocess.check_output(["vm_stat"]).decode()
-    stats = {}
-    for line in out.splitlines()[1:]:
-        if ":" in line:
-            k, v = line.split(":", 1); stats[k.strip()] = int(v.strip().rstrip(".") or 0)
-    swap = subprocess.check_output(["sysctl", "-n", "vm.swapusage"]).decode()
-    used_mib = float(swap.split("used = ")[1].split("M")[0])
-    try:
-        mp = subprocess.check_output(["memory_pressure"], timeout=5).decode()
-        free_pct = int(mp.strip().splitlines()[-1].split(":")[1].strip().rstrip("%"))
-    except Exception:
-        free_pct = None
-    return {"t": time.time(), "compressor_gib": stats.get("Pages occupied by compressor", 0) * PAGE / 2**30, "swap_used_mib": used_mib,
-            "free_pct": free_pct, "free_gib": stats.get("Pages free", 0) * PAGE / 2**30, "active_gib": stats.get("Pages active", 0) * PAGE / 2**30,
-            "wired_gib": stats.get("Pages wired down", 0) * PAGE / 2**30, "swapouts": stats.get("Swapouts", 0)}
+    def sysctl(key, flag="-n"):
+        return subprocess.check_output(["/usr/sbin/sysctl", flag, key], timeout=2)
+
+    lines = subprocess.check_output(["/usr/bin/vm_stat"], text=True, timeout=2).splitlines()
+    page = int(re.search(r"page size of (\d+) bytes", lines[0])[1])
+    pages = {}
+    for line in lines[1:]:
+        key, _, value = line.partition(":")
+        if key in ("Anonymous pages", "Pages wired down", "Pages occupied by compressor"):
+            pages[key] = int(value.strip().rstrip(".")) * page
+    # Darwin xsw_usage.xsu_used, in bytes. Avoid rounded sysctl text at +1 GiB.
+    swap = struct.unpack("=QQQII", sysctl("vm.swapusage", "-b"))[2]
+    return {
+        "memsize_bytes": int(sysctl("hw.memsize")),
+        "anonymous_bytes": pages["Anonymous pages"],
+        "wired_bytes": pages["Pages wired down"],
+        "compressor_bytes": pages["Pages occupied by compressor"],
+        "swap_bytes": swap,
+        "pressure_level": int(sysctl("kern.memorystatus_vm_pressure_level")),
+        "t": time.monotonic(),
+    }
 
 
-def host_footprint_gib():
-    """Anonymous pageable + wired + compressor-occupied memory of the whole host (the model process included if running)."""
-    def g(k):
-        return int(subprocess.check_output(["sysctl", "-n", k]).decode().strip())
-    anon = g("vm.page_pageable_internal_count") * PAGE / 2**30
-    vs = read_vm_stat()
-    return anon + vs["wired_gib"] + vs["compressor_gib"], g("hw.memsize") / 2**30
+def footprint(sample):
+    return sample["anonymous_bytes"] + sample["wired_bytes"] + sample["compressor_bytes"]
+
+
+def admission(sample):
+    """Use this sample, unchanged, as the fixed baseline for this run."""
+    sample["available_bytes"] = sample["memsize_bytes"] - footprint(sample)
+    if sample["pressure_level"] >= 2:
+        return "pressure at admission"
+    return None
+
+
+def observe(base, sample, warning_since):
+    """Return the stop reason and the start of the current level-2 interval."""
+    level = sample["pressure_level"]
+    now = sample["t"]
+    if level != 2:
+        warning_since = None
+    elif warning_since is None:
+        warning_since = now
+    sample["available_bytes"] = sample["memsize_bytes"] - footprint(sample)
+    sample["swap_growth_bytes"] = sample["swap_bytes"] - base["swap_bytes"]
+    sample["compressor_growth_bytes"] = sample["compressor_bytes"] - base["compressor_bytes"]
+    reason = None
+    if level == 4:
+        reason = "pressure level 4"
+    elif warning_since is not None and now - warning_since >= 5:
+        reason = "pressure level 2 for 5 seconds"
+    elif sample["swap_growth_bytes"] > GIB:
+        reason = "swap growth over 1 GiB"
+    elif sample["compressor_growth_bytes"] > 4 * GIB:
+        reason = "compressor growth over 4 GiB"
+    return reason, warning_since
+
+
+def after_cleanup(base):
+    """Run only after the parent reaps its child and removes per-run scratch."""
+    time.sleep(10)
+    post = read_vm_stat()
+    before, after = footprint(base), footprint(post)
+    post["available_bytes"] = post["memsize_bytes"] - after
+    return {"baseline_bytes": before, "post_bytes": after, "delta_bytes": after - before,
+            "leak_finding": after - before > GIB, "post_sample": post}
 
 
 def alive(pid):
     try:
-        os.kill(pid, 0); return True
+        os.kill(pid, 0)
+        return True
     except ProcessLookupError:
         return False
-    except PermissionError:
-        return True
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--pid", type=int, required=True, help="the one process this watchdog may terminate (verified by the caller)")
-    ap.add_argument("--status", required=True, help="status JSON rewritten every sample")
-    ap.add_argument("--log", required=True, help="append-only event log (JSON lines)")
-    ap.add_argument("--interval", type=float, default=5.0); ap.add_argument("--window", type=float, default=60.0)
-    ap.add_argument("--comp-gib", type=float, default=1.0); ap.add_argument("--swap-mib", type=float, default=256.0)
-    ap.add_argument("--min-free-pct", type=int, default=10)
-    ap.add_argument("--headroom-gib", type=float, default=8.0); ap.add_argument("--ceiling-gib", type=float, default=None, help="admitted total working-set ceiling of the target (residents + expert cache + activations/allocator reserve)")
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--pid", type=int, help="dedicated process-group leader started by the caller")
+    ap.add_argument("--baseline", help="read_vm_stat JSON captured by the owner before launch")
+    ap.add_argument("--status", required=True)
+    ap.add_argument("--log", required=True)
+    ap.add_argument("--interval", type=float, default=0.1)
     ap.add_argument("--grace", type=float, default=30.0)
-    ap.add_argument("--synthetic", default=None, help="JSON list of samples instead of the host (validation)")
+    ap.add_argument("--synthetic", help="JSON list, first sample is the pre-run baseline. Never signals.")
     ap.add_argument("--max-seconds", type=float, default=12 * 3600)
     args = ap.parse_args(argv)
-    feed = json.load(open(args.synthetic)) if args.synthetic else None
+    feed = None
+    if args.synthetic:
+        with open(args.synthetic) as source:
+            feed = json.load(source)
+        if not feed:
+            ap.error("empty synthetic feed")
+        for i, sample in enumerate(feed):
+            sample.setdefault("t", i * args.interval)
+    elif args.pid is None or args.pid <= 1 or not args.baseline:
+        ap.error("live mode requires a target PID and its pre-run baseline")
 
     def log(event, **kw):
         with open(args.log, "a") as fh:
             fh.write(json.dumps({"t": time.time(), "event": event, **kw}) + "\n")
 
-    rolling = {}
+    if feed is not None:
+        base = feed[0]
+    else:
+        with open(args.baseline) as source:
+            base = json.load(source)
 
-    def write_status(state, sample, extra=None):
-        json.dump({"state": state, "pid": args.pid, "sample": sample, "rolling": dict(rolling), "thresholds": {"comp_gib": args.comp_gib, "swap_mib": args.swap_mib, "min_free_pct": args.min_free_pct, "window_s": args.window, "headroom_gib": args.headroom_gib, "ceiling_gib": args.ceiling_gib},
-                   **(extra or {})}, open(args.status + ".tmp", "w"), indent=1)
+    def status(state, sample, **fields):
+        with open(args.status + ".tmp", "x") as out:
+            json.dump({"state": state, "pid": args.pid, "baseline": base,
+                       "sample": sample, **fields}, out)
         os.replace(args.status + ".tmp", args.status)
 
-    if args.ceiling_gib is not None and feed is None:
-        footprint, memsize = host_footprint_gib()
-        headroom = memsize - footprint - args.ceiling_gib
-        log("headroom_check", footprint_gib=round(footprint, 1), memsize_gib=round(memsize, 1), ceiling_gib=args.ceiling_gib, projected_headroom_gib=round(headroom, 1), ok=headroom >= args.headroom_gib)
-        if headroom < args.headroom_gib:
-            write_status("HEADROOM_REFUSED", None, {"projected_headroom_gib": round(headroom, 1)})
-            print(f"HEADROOM_REFUSED projected {headroom:.1f} GiB < {args.headroom_gib}", flush=True)
-            return 3
-    history = []; t_start = time.time(); state = "WATCHING"; log("start", pid=args.pid, synthetic=bool(feed))
-    i = 0
+    trigger = admission(base)
+    log("start", baseline=base, synthetic=feed is not None)
+    if trigger:
+        status("PRESSURE_REFUSED", base, trigger=trigger)
+        return 3
+    since = None
+    sample = base
+    status("WATCHING", base)
+    i = 1
     while True:
-        sample = feed[i] if feed is not None else read_vm_stat()
         if feed is not None:
-            sample = dict(sample); sample.setdefault("t", t_start + i * args.interval); i += 1
-        history.append(sample); history = [s for s in history if sample["t"] - s["t"] <= args.window]
-        base = history[0]
-        d_comp = sample["compressor_gib"] - base["compressor_gib"]; d_swap = sample["swap_used_mib"] - base["swap_used_mib"]
-        trigger = None
-        if d_comp > args.comp_gib:
-            trigger = f"compressor +{d_comp:.2f} GiB in {sample['t'] - base['t']:.0f}s"
-        elif d_swap > args.swap_mib:
-            trigger = f"swap +{d_swap:.0f} MiB in {sample['t'] - base['t']:.0f}s"
-        elif sample.get("free_pct") is not None and sample["free_pct"] < args.min_free_pct:
-            trigger = f"memory_pressure free {sample['free_pct']}% < {args.min_free_pct}%"
-        target_alive = alive(args.pid)
-        rolling.update({"d_comp_gib": round(d_comp, 3), "d_swap_mib": round(d_swap, 1), "window_s": round(sample["t"] - base["t"], 1)})
-        write_status(state, sample, {"target_alive": target_alive})
-        if not target_alive:
-            log("target_exited"); write_status("TARGET_EXITED", sample); return 0
+            if i == len(feed):
+                status("FEED_DONE", sample)
+                return 0
+            sample = feed[i]
+            i += 1
+        else:
+            if not alive(args.pid):
+                status("TARGET_EXITED", sample)
+                return 0
+            if time.monotonic() - base["t"] > args.max_seconds:
+                status("MAX_SECONDS", sample)
+                return 0
+            time.sleep(args.interval)
+            sample = read_vm_stat()
+        trigger, since = observe(base, sample, since)
+        status("WATCHING", sample, warning_since=since)
         if trigger:
-            log("trigger", reason=trigger, sample=sample); state = "TERMINATING"
+            log("trigger", reason=trigger, sample=sample)
+            if feed is not None:
+                status("WOULD_TERMINATE", sample, trigger=trigger)
+                return 1
+            # Never signal an arbitrary PID. Only the owner's separate child group.
+            parent = subprocess.run(["/bin/ps", "-p", str(args.pid), "-o", "ppid="],
+                                    text=True, capture_output=True)
             try:
+                if (parent.stdout.strip() != str(os.getppid())
+                        or os.getpgid(args.pid) != args.pid):
+                    status("UNVERIFIED_TARGET", sample, trigger=trigger)
+                    return 2
                 os.kill(args.pid, signal.SIGTERM)
             except ProcessLookupError:
-                write_status("TARGET_EXITED", sample); return 0
-            deadline = time.time() + args.grace
-            while time.time() < deadline and alive(args.pid):
-                time.sleep(0.5 if feed is None else 0)
-                if feed is not None:
-                    break
-            if alive(args.pid) and feed is None:
-                log("needs_operator", reason="target survived SIGTERM within grace"); write_status("NEEDS_OPERATOR", sample, {"trigger": trigger})
-                print(f"NEEDS_OPERATOR {trigger}", flush=True); return 2
-            log("terminated", reason=trigger); write_status("TERMINATED", sample, {"trigger": trigger})
-            print(f"TERMINATED {trigger}", flush=True); return 1
-        if feed is not None and i >= len(feed):
-            write_status("FEED_DONE", sample); return 0
-        if time.time() - t_start > args.max_seconds:
-            write_status("MAX_SECONDS", sample); return 0
-        time.sleep(args.interval if feed is None else 0)
+                status("TARGET_EXITED", sample)
+                return 0
+            deadline = time.monotonic() + args.grace
+            while time.monotonic() < deadline and alive(args.pid):
+                time.sleep(0.1)
+            if alive(args.pid):
+                status("NEEDS_OPERATOR", sample, trigger=trigger)
+                return 2
+            status("TERMINATED", sample, trigger=trigger)
+            return 1
 
 
 if __name__ == "__main__":

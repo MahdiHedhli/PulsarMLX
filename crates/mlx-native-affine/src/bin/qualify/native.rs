@@ -59,6 +59,8 @@ impl std::fmt::Display for NativeError {
 thread_local! {
     static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
     static HANDLER_MESSAGES: Cell<u64> = const { Cell::new(0) };
+    static CONSUMED_MESSAGES: Cell<u64> = const { Cell::new(0) };
+    static AFFINE_OPERATION_MESSAGES: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The process-wide MLX-C error handler: copy the message into the
@@ -101,8 +103,58 @@ pub fn handler_messages() -> u64 {
     HANDLER_MESSAGES.with(Cell::get)
 }
 
-fn take_error() -> Option<String> {
+fn take_unattributed_error() -> Option<String> {
     LAST_ERROR.with(|s| s.borrow_mut().take())
+}
+
+fn take_error() -> Option<String> {
+    let message = take_unattributed_error();
+    if message.is_some() {
+        CONSUMED_MESSAGES.with(|count| count.set(count.get() + 1));
+    }
+    message
+}
+
+pub(crate) fn consumed_handler_messages() -> u64 {
+    CONSUMED_MESSAGES.with(Cell::get)
+}
+
+/// A residual callback from an earlier operation cannot be attributed to affine4.
+pub(crate) fn check_affine_entry() -> Result<(), NativeError> {
+    match take_unattributed_error() {
+        Some(message) => Err(NativeError::Accessor {
+            call: "before affine4 bridge",
+            message: Some(message),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Drain an operation message before any bridge cleanup can replace it.
+pub(crate) fn affine_operation_message() -> Option<String> {
+    let message = take_error();
+    if message.is_some() {
+        AFFINE_OPERATION_MESSAGES.with(|n| n.set(n.get() + 1));
+    }
+    message
+}
+
+pub(crate) fn affine_operation_messages() -> u64 {
+    AFFINE_OPERATION_MESSAGES.with(Cell::get)
+}
+
+/// MLX-C can call the error handler even for a void release.
+pub(crate) fn affine_cleanup_status(call: &str, st: i32) -> bool {
+    let message = take_error();
+    if st == 0 && message.is_none() {
+        return true;
+    }
+    let detail = match message {
+        Some(text) => format!("{call}: {text}"),
+        None => call.to_owned(),
+    };
+    record_cleanup("studio017_affine4 release/drain", st, Some(detail));
+    false
 }
 
 fn status(call: &'static str, status: c_int) -> Result<(), NativeError> {
@@ -212,7 +264,7 @@ pub fn cleanup_errors() -> Vec<CleanupError> {
 /// Record any message still in the error slot as a cleanup failure (called
 /// after teardown, before the report is written).
 pub fn drain_residual_error(label: &'static str) {
-    if let Some(m) = take_error() {
+    if let Some(m) = take_unattributed_error() {
         record_cleanup(label, 0, Some(m));
     }
 }
@@ -332,11 +384,18 @@ pub fn metal_available() -> Result<bool, NativeError> {
     Ok(b)
 }
 
+#[derive(Clone, Copy)]
+struct DeferredRelease {
+    payload: *mut c_void,
+    release: unsafe fn(*mut c_void),
+}
+
 /// One owned device + stream.
 pub struct NativeContext {
     device: ffi::mlx_device,
     stream: ffi::mlx_stream,
     live_arrays: Cell<i64>,
+    deferred_release: Cell<Option<DeferredRelease>>,
     _not_send_sync: PhantomData<*const ()>,
 }
 
@@ -380,12 +439,26 @@ impl NativeContext {
             device,
             stream,
             live_arrays: Cell::new(0),
+            deferred_release: Cell::new(None),
             _not_send_sync: PhantomData,
         })
     }
 
     pub fn live_arrays(&self) -> i64 {
         self.live_arrays.get()
+    }
+
+    /// Borrow the owned stream for a synchronous native bridge.
+    ///
+    /// # Safety
+    /// The caller must keep this context alive throughout the call, use the
+    /// handle only on this thread, and neither retain nor free it. The bridge
+    /// must finish evaluation and synchronize before exposing host output.
+    /// Other operations on this context use this same stream, so sequential
+    /// bridge and quantized operations retain stream ordering. Drop remains
+    /// the sole owner of the stream and its final synchronization/free.
+    pub(crate) unsafe fn borrowed_stream(&self) -> ffi::mlx_stream {
+        self.stream
     }
 
     /// R-DEVICE inputs, queried fresh (E1: asserted before every op).
@@ -409,13 +482,38 @@ impl NativeContext {
         })
     }
 
+    pub(crate) fn has_deferred_release(&self) -> bool {
+        self.deferred_release.get().is_some()
+    }
+
+    /// A failed stream drain leaves completion unknown. The caller owns a
+    /// single bundle of handles and reserves the empty slot before dispatch.
+    pub(crate) unsafe fn retain_until_sync(
+        &self,
+        payload: *mut c_void,
+        release: unsafe fn(*mut c_void),
+    ) {
+        assert!(self.deferred_release.get().is_none());
+        self.deferred_release
+            .set(Some(DeferredRelease { payload, release }));
+    }
+
+    fn release_quiesced(&self) {
+        if let Some(held) = self.deferred_release.take() {
+            // SAFETY: a successful synchronization of this exact stream precedes this call.
+            unsafe { (held.release)(held.payload) };
+        }
+    }
+
     pub fn synchronize(&self) -> Result<(), NativeError> {
         // SAFETY: owned, non-empty stream.
         ffi::numerical(|| {
             status("mlx_synchronize", unsafe {
                 ffi::mlx_synchronize(self.stream)
             })
-        })
+        })?;
+        self.release_quiesced();
+        Ok(())
     }
 
     fn adopt(&self, raw: ffi::mlx_array) -> NativeArray<'_> {
@@ -599,15 +697,25 @@ impl Drop for NativeContext {
         }
         // SAFETY: owned, non-empty stream and device, each freed once.
         let st = ffi::numerical(|| unsafe { ffi::mlx_synchronize(self.stream) });
-        if INJECT_TEARDOWN_SYNC_FAILURE.swap(false, Ordering::SeqCst) {
-            let _ = cleanup_status("mlx_synchronize (context teardown)", st);
+        let synchronized = cleanup_status("mlx_synchronize (context teardown)", st);
+        let injected = INJECT_TEARDOWN_SYNC_FAILURE.swap(false, Ordering::SeqCst);
+        if injected {
             record_cleanup(
                 "mlx_synchronize (context teardown)",
                 1,
                 Some("injected cleanup failure (test fault cleanup-sync)".into()),
             );
-        } else {
-            cleanup_status("mlx_synchronize (context teardown)", st);
+        }
+        if self.has_deferred_release() {
+            if synchronized && !injected {
+                self.release_quiesced();
+            } else {
+                // The child must terminate. Foreign handles, their bundle and
+                // the stream/device intentionally remain pinned until process exit.
+                record_cleanup("unconfirmed affine4 stream completion", -1, Some(
+                    "one affine4 handle bundle and its stream/device retained until process exit".into()));
+                return;
+            }
         }
         cleanup_status("mlx_stream_free (context teardown)", unsafe {
             ffi::mlx_stream_free(self.stream)
