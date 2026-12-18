@@ -2,6 +2,9 @@
 //! No reference, expected ID/logits, route override, or sampling input.
 //! Backend tensors use f32 buffers to carry represented bf16/F32 checkpoint values on the host.
 //! Packed matmuls, the router projection and original argpartition are provider operations.
+#[path = "sparse.rs"]
+mod sparse;
+
 pub type R<T> = Result<T, String>;
 pub trait Provider {
     fn allow_cutoff_ties(&self) -> bool {
@@ -470,6 +473,7 @@ struct LayerCache {
     state: Vec<f32>,
     latent: Vec<f32>,
     indexer: Vec<f32>,
+    pools: sparse::PoolCache,
     prefill: usize,
     heads: Vec<(Vec<f32>, Vec<f32>)>,
 }
@@ -646,6 +650,14 @@ fn attend(qh: &[f32], keys: &[f32], values: &[f32], scale_dim: usize) -> R<Vec<f
     Ok(value)
 }
 
+fn gather_rows(rows: &[f32], width: usize, positions: &[usize]) -> Vec<f32> {
+    let mut selected = Vec::with_capacity(positions.len() * width);
+    for &i in positions {
+        selected.extend_from_slice(&rows[i * width..(i + 1) * width]);
+    }
+    selected
+}
+
 fn mla(
     p: &mut impl Provider,
     w: &mut impl Witness,
@@ -654,6 +666,7 @@ fn mla(
     x: &[f32],
     cache: &mut LayerCache,
     s: Shape,
+    batch_end: usize,
 ) -> R<Vec<f32>> {
     let qa = proj(p, b, "q_a_proj", None, x, s.qrank)?;
     let qr = norm(p, b, "q_a_layernorm.weight", &qa)?;
@@ -664,12 +677,17 @@ fn mla(
     cache.latent.extend_from_slice(&kv);
     w.vector(i, "mla.latent", &cache.latent)?;
     let ix = format!("{b}.indexer");
-    let _iq = proj(p, &ix, "wq_b", None, &qr, s.index_h * s.index_d)?;
+    let iq = proj(p, &ix, "wq_b", None, &qr, s.index_h * s.index_d)?;
     let kw = proj(p, &ix, "wk", None, x, s.index_d)?;
     let nw = param(p, &ix, "k_norm.weight", s.index_d)?;
     let nb = param(p, &ix, "k_norm.bias", s.index_d)?;
     let mut indexer = layer_norm(&kw, &nw, &nb);
     let cg = param(p, &ix, "index_kpool_compress_gate", s.index_d * s.d)?;
+    let cg = if batch_end > sparse::TOPK {
+        bvec(cg, "index_kpool_compress_gate")?
+    } else {
+        cg
+    };
     indexer.extend(cg.chunks_exact(s.d).map(|row| bf(dot(row, x))));
     indexer.push(1.);
     finite(&indexer, "indexer cache")?;
@@ -682,10 +700,26 @@ fn mla(
     }
     w.vector(i, "mla.indexer", &cache.indexer)?;
     w.vector(i, "state.offset", &[cache.offset as f32])?;
+    let mut positions = if batch_end > sparse::TOPK {
+        let selected = cache.pools.select(p, &ix, x, &iq, &cache.indexer, s)?;
+        let witness: Vec<_> = selected.iter().map(|&position| position as f32).collect();
+        w.vector(i, "mla.selected", &witness)?;
+        Some(selected)
+    } else {
+        None
+    };
     // For the batched part of the serving prompt, the reference projects
     // both K and V before attention. Advance causally one row at a time.
     // Each head retains only the visible prefix. Keep the latent for decode.
     if cache.offset <= cache.prefill {
+        // The reference scatters its selected indices into a mask, so the
+        // attention reduction follows chronological key order in prefill.
+        let mut mask = positions
+            .as_deref_mut()
+            .filter(|ids| ids.len() < cache.offset);
+        if let Some(ids) = mask.as_deref_mut() {
+            ids.sort_unstable();
+        }
         if cache.offset == 1 {
             cache.heads.resize_with(s.sparse_h, Default::default);
         }
@@ -698,18 +732,29 @@ fn mla(
             if keys.len() != cache.offset * s.sparse_d || values.len() != keys.len() {
                 return Err("expanded prefix geometry".into());
             }
-            out.extend(attend(q, keys, values, s.sparse_d)?);
+            let value = if let Some(ids) = mask.as_deref() {
+                let keys = gather_rows(keys, s.sparse_d, ids);
+                let values = gather_rows(values, s.sparse_d, ids);
+                attend(q, &keys, &values, s.sparse_d)?
+            } else {
+                attend(q, keys, values, s.sparse_d)?
+            };
+            out.extend(value);
         }
         if cache.offset == cache.prefill {
             cache.heads.clear();
         }
         return proj(p, b, "o_proj", None, &out, s.d);
     }
-    // Short-context index bypass. Query length one uses the latent as K and V.
+    // Decode uses the same latent for K and V and gathers in indexer order.
+    let selected_latent = positions
+        .as_deref()
+        .map(|ids| gather_rows(&cache.latent, s.latent, ids));
+    let latent = selected_latent.as_deref().unwrap_or(&cache.latent);
     let mut out = Vec::with_capacity(s.sparse_h * s.sparse_d);
     for (h, q) in allq.chunks_exact(s.sparse_d).enumerate() {
         let qh = proj(p, b, "embed_q", Some(h), q, s.latent)?;
-        let value = attend(&qh, &cache.latent, &cache.latent, s.sparse_d)?;
+        let value = attend(&qh, latent, latent, s.sparse_d)?;
         let v = if cache.offset == 1 { &kv } else { &value };
         out.extend(proj(p, b, "unembed_out", Some(h), v, s.sparse_d)?);
     }
@@ -850,7 +895,16 @@ fn advance_rows(
             let y = &inputs[j];
             let x = &mut streams[j];
             let branch = if i % 4 == 3 {
-                mla(p, w, i, &att, y, &mut state.layers[i], s)?
+                mla(
+                    p,
+                    w,
+                    i,
+                    &att,
+                    y,
+                    &mut state.layers[i],
+                    s,
+                    state.position + count,
+                )?
             } else {
                 let row = fused.as_ref().map(|(v, a, gate)| {
                     let n = s.kda_d * s.kda_h;
