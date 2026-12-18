@@ -406,6 +406,62 @@ unsafe extern "C" fn affine_event(
     }
 }
 
+impl Metal {
+    fn project_prompt(
+        &mut self,
+        base: &str,
+        key: &str,
+        input: &[f32],
+        count: usize,
+        d: usize,
+        n: usize,
+    ) -> R<Vec<f32>> {
+        if !(2..=255).contains(&count) || input.len() != count * d {
+            return Err("prefill projection geometry".into());
+        }
+        let started = std::time::Instant::now();
+        let path = format!("{base}.{key}");
+        let m = self.src.matrix(&path, None).map_err(err)?;
+        if (m.rows, m.cols, m.bits) != (n, d, 8) {
+            return Err("prefill matrix geometry".into());
+        }
+        let mut blocks = [Vec::new(), Vec::new(), Vec::new()];
+        for off in (0..n).step_by(MAX_ROWS) {
+            let tile = self
+                .src
+                .tile(&m, off, (n - off).min(MAX_ROWS))
+                .map_err(err)?;
+            for (dest, src) in blocks.iter_mut().zip(tile) {
+                dest.extend_from_slice(&src);
+            }
+        }
+        let [pw, sc, bi] = blocks;
+        let ready = std::time::Instant::now();
+        let y = native_tile(
+            &self.ctx,
+            d,
+            8,
+            n,
+            &pw,
+            &sc,
+            &bi,
+            Some(input),
+            true,
+            count,
+            None,
+        )?;
+        if let Some(cache) = self.rows.as_mut() {
+            if cache.profile {
+                cache.counters[0] += (ready - started).as_nanos() as u64;
+            }
+            if cache.profile {
+                cache.counters[3] += ready.elapsed().as_nanos() as u64;
+            }
+        }
+        Ok(y)
+    }
+}
+
 impl Provider for Metal {
     fn allow_cutoff_ties(&self) -> bool {
         // Membership policy belongs to the entry point, independent of cache ownership.
@@ -533,54 +589,21 @@ impl Provider for Metal {
     }
 
     fn prefill_gate(&mut self, base: &str, key: &str, input: &[f32], count: usize) -> R<Vec<f32>> {
-        const N: usize = 8192;
-        const D: usize = 128;
-        if !matches!(key, "g_b_proj" | "forget_gate.f_b_proj")
-            || !(2..=255).contains(&count)
-            || input.len() != count * D
-        {
-            return Err("gate prefill input geometry".into());
+        if !matches!(key, "g_b_proj" | "forget_gate.f_b_proj") {
+            return Err("unknown prefill gate".into());
         }
-        let started = std::time::Instant::now();
-        let path = format!("{base}.{key}");
-        let m = self.src.matrix(&path, None).map_err(err)?;
-        if (m.rows, m.cols, m.bits) != (N, D, 8) {
-            return Err("gate prefill matrix geometry".into());
+        self.project_prompt(base, key, input, count, 128, 8192)
+    }
+    fn prefill_dense(&mut self, base: &str, key: &str, input: &[f32], count: usize) -> R<Vec<f32>> {
+        if !base.ends_with(".mlp") {
+            return Err("not a dense MLP".into());
         }
-        let mut blocks = [Vec::new(), Vec::new(), Vec::new()];
-        for off in (0..N).step_by(MAX_ROWS) {
-            let tile = self
-                .src
-                .tile(&m, off, (N - off).min(MAX_ROWS))
-                .map_err(err)?;
-            for (dest, src) in blocks.iter_mut().zip(tile) {
-                dest.extend_from_slice(&src);
-            }
-        }
-        let [pw, sc, bi] = blocks;
-        let ready = std::time::Instant::now();
-        let y = native_tile(
-            &self.ctx,
-            D,
-            8,
-            N,
-            &pw,
-            &sc,
-            &bi,
-            Some(input),
-            true,
-            count,
-            None,
-        )?;
-        if let Some(cache) = self.rows.as_mut() {
-            if cache.profile {
-                cache.counters[0] += (ready - started).as_nanos() as u64;
-            }
-            if cache.profile {
-                cache.counters[3] += ready.elapsed().as_nanos() as u64;
-            }
-        }
-        Ok(y)
+        let (d, n) = match key {
+            "up_proj" | "gate_proj" => (4096, 12288),
+            "down_proj" => (12288, 4096),
+            _ => return Err("unknown dense projection".into()),
+        };
+        self.project_prompt(base, key, input, count, d, n)
     }
 
     fn prefill_key(&mut self, base: &str, h: usize, kv: &[f32]) -> R<Vec<f32>> {
@@ -748,8 +771,10 @@ fn native_tile(
     if batch == 0
         || batch > 255
         || (batch > 1
-            && (!matches!((n, cols), (24896, 4096) | (8192, 128))
-                || bits != 8
+            && (!matches!(
+                (n, cols),
+                (24896, 4096) | (8192, 128) | (12288, 4096) | (4096, 12288)
+            ) || bits != 8
                 || !transpose
                 || x.is_none()))
         || x.is_some_and(|v| v.len() != batch * reduction)

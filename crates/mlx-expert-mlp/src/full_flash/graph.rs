@@ -31,6 +31,16 @@ pub trait Provider {
     ) -> R<Vec<f32>> {
         Err("batched KDA gate projection unavailable".into())
     }
+    /// One dense FFN projection over all rows of the actual append.
+    fn prefill_dense(
+        &mut self,
+        _base: &str,
+        _key: &str,
+        _input: &[f32],
+        _count: usize,
+    ) -> R<Vec<f32>> {
+        Err("dense prefill projection unavailable".into())
+    }
     /// Serving prefill uses the same head matrix with the opposite orientation.
     fn prefill_key(&mut self, _base: &str, _head: usize, _kv: &[f32]) -> R<Vec<f32>> {
         Err("prefill K projection unavailable".into())
@@ -301,6 +311,25 @@ fn mlp(p: &mut impl Provider, base: &str, id: Option<usize>, x: &[f32], ff: usiz
         *gg = bf(silu_b(gg.min(10.0)) * uu.clamp(-10., 10.));
     }
     proj(p, base, "down_proj", id, &g, x.len())
+}
+// A multi-row dense FFN is three independent matrix dispatches. Preserve
+// the same BF16 clamping and activation boundaries as single-row decode.
+fn dense_rows(p: &mut impl Provider, base: &str, x: &[f32], count: usize, s: Shape) -> R<Vec<f32>> {
+    if !(2..=255).contains(&count) || x.len() != count * s.d {
+        return Err("dense prefill geometry".into());
+    }
+    let mut matrix = |key: &str, v: &[f32], width: usize| {
+        bvec(
+            exact(p.prefill_dense(base, key, v, count)?, count * width, key)?,
+            key,
+        )
+    };
+    let up = matrix("up_proj", x, s.dense_ff)?;
+    let mut prod = matrix("gate_proj", x, s.dense_ff)?;
+    for (g, u) in prod.iter_mut().zip(up) {
+        *g = bf(silu_b(g.min(10.0)) * u.clamp(-10., 10.));
+    }
+    matrix("down_proj", &prod, s.d)
 }
 fn selected(scores: &[f32], corrected: &[f32], ids: &[usize], k: usize) -> R<(Vec<f32>, f32)> {
     let n = scores.len();
@@ -906,6 +935,9 @@ fn advance_rows(
         } else {
             None
         };
+        let batch_dense = count > 1 && i < s.dense_layers;
+        let mut dense_inputs = Vec::new();
+        let mut dense_mixes = Vec::new();
         for j in 0..count {
             let w = &mut sinks[j];
             let a = &mixes[j];
@@ -938,6 +970,11 @@ fn advance_rows(
             let m = hyper(p, &format!("{root}.ffn_hc"), x, s.d)?;
             witness_mix(w, i, "mhc.ffn", &m)?;
             let y = norm(p, &root, "post_attention_layernorm.weight", &m.collapsed)?;
+            if batch_dense {
+                dense_inputs.extend(y);
+                dense_mixes.push(m);
+                continue;
+            }
             let branch = if i < s.dense_layers {
                 mlp(p, &ffn, None, &y, s.dense_ff)?
             } else {
@@ -946,6 +983,14 @@ fn advance_rows(
             w.vector(i, "ffn.output", &branch)?;
             *x = expand(x, &branch, &m)?;
             w.vector(i, "layer.streams", x)?;
+        }
+        if batch_dense {
+            let branches = dense_rows(p, &ffn, &dense_inputs, count, s)?;
+            for (j, branch) in branches.chunks_exact(s.d).enumerate() {
+                sinks[j].vector(i, "ffn.output", branch)?;
+                streams[j] = expand(&streams[j], branch, &dense_mixes[j])?;
+                sinks[j].vector(i, "layer.streams", &streams[j])?;
+            }
         }
         if count > 1 {
             println!("prefill layer {i} complete");
@@ -1234,6 +1279,22 @@ mod tests {
             }
             Ok(out)
         }
+        fn prefill_dense(&mut self, b: &str, key: &str, x: &[f32], count: usize) -> R<Vec<f32>> {
+            assert!(b.ends_with(".mlp"));
+            let d = match key {
+                "gate_proj" | "up_proj" => SMALL.d,
+                "down_proj" => SMALL.dense_ff,
+                _ => panic!(),
+            };
+            assert_eq!(x.len(), count * d);
+            self.loads
+                .push((format!("{b}.{key}.batch_dense"), Some(count)));
+            let mut out = Vec::new();
+            for row in x.chunks_exact(d) {
+                out.extend(self.linear(&format!("{b}.{key}"), None, row)?);
+            }
+            Ok(out)
+        }
         fn prefill_key(&mut self, b: &str, h: usize, kv: &[f32]) -> R<Vec<f32>> {
             assert_eq!(kv.len(), SMALL.latent);
             self.loads.push((format!("{b}.expanded_k"), Some(h)));
@@ -1349,6 +1410,13 @@ mod tests {
             calls,
             vec![Some(tokens.len()); 2 * (0..SMALL.layers).filter(|i| i % 4 != 3).count()]
         );
+        let dense: Vec<_> = p
+            .loads
+            .iter()
+            .filter(|(k, _)| k.ends_with(".batch_dense"))
+            .map(|(_, n)| *n)
+            .collect();
+        assert_eq!(dense, vec![Some(tokens.len()); 3 * SMALL.dense_layers]);
         p.loads.clear();
         for (j, &token) in tokens.iter().enumerate() {
             let mut one = Audit::default();
@@ -1366,7 +1434,10 @@ mod tests {
             advance(&mut p, &mut y, 5, SMALL, &mut serial).unwrap()
         );
         assert_eq!(x.obs, y.obs);
-        assert!(!p.loads.iter().any(|(k, _)| k.ends_with(".batch_gate")));
+        assert!(!p
+            .loads
+            .iter()
+            .any(|(k, _)| k.ends_with(".batch_gate") || k.ends_with(".batch_dense")));
         let mut fresh = DecodeState::serving(3);
         p.bad = true;
         let mut sinks = [Audit::default(), Audit::default(), Audit::default()];
