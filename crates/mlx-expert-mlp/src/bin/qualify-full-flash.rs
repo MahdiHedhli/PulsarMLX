@@ -5,9 +5,6 @@ mod child;
 #[cfg(all(pulsar_native_mlx, not(test), not(pulsar_diagnostic)))]
 #[path = "../full_flash/child.rs"]
 mod child;
-#[cfg(all(pulsar_native_mlx, not(test)))]
-#[path = "../full_flash/native_images.rs"]
-mod native_images;
 #[cfg(pulsar_native_mlx)]
 #[path = "../../../mlx-native-affine/src/bin/qualify/ffi.rs"]
 mod ffi;
@@ -16,6 +13,9 @@ mod graph;
 #[cfg(pulsar_native_mlx)]
 #[path = "../../../mlx-native-affine/src/bin/qualify/native.rs"]
 mod native;
+#[cfg(all(pulsar_native_mlx, not(test)))]
+#[path = "../full_flash/native_images.rs"]
+mod native_images;
 #[cfg(pulsar_native_mlx)]
 #[path = "../full_flash/provider.rs"]
 mod provider;
