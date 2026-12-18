@@ -28,6 +28,7 @@ struct Sink {
     compact: bool,
     capture_state: bool,
     trace_kda0: bool,
+    cancel: bool,
     out: PathBuf,
     files: serde_json::Map<String, Value>,
     routes: Vec<Value>,
@@ -68,6 +69,9 @@ impl Sink {
 }
 impl graph::Witness for Sink {
     fn vector(&mut self, l: usize, n: &str, x: &[f32]) -> R<()> {
+        if self.cancel && l == 1 && n == "attention.output" {
+            return Err("cooperative prefill cancellation".into());
+        }
         if self.compact
             && !(self.trace_kda0 && l == 0 && n.starts_with("kda."))
             && !(self.capture_state
@@ -77,6 +81,7 @@ impl graph::Witness for Sink {
                         | "kda.recurrent_state"
                         | "mla.latent"
                         | "mla.indexer"
+                        | "mla.selected"
                         | "state.offset"
                 ))
         {
@@ -139,6 +144,40 @@ impl graph::Witness for Sink {
         Ok(())
     }
 }
+const CONTEXT_ID: &str = "8670dce17efd1a418e3c049d9e6482e4ac7f74a4dd500e6e727e85cce500615d";
+const APPENDS: [usize; 16] = [
+    33, 273, 513, 753, 993, 1233, 1473, 1713, 1953, 2047, 2051, 2083, 2319, 2555, 2791, 2792,
+];
+
+fn context(plan: &Value, reset: bool, probe: bool) -> R<Vec<usize>> {
+    let mut prompt: Vec<usize> = serde_json::from_value(plan["prompt"].clone()).map_err(err)?;
+    if prompt.len() != 2792
+        || prompt.iter().any(|t| *t >= 154880)
+        || sha256_hex(
+            &prompt
+                .iter()
+                .flat_map(|&v| (v as u32).to_le_bytes())
+                .collect::<Vec<_>>(),
+        ) != CONTEXT_ID
+    {
+        return Err("expected the complete frozen long prompt".into());
+    }
+    if reset || probe {
+        prompt.truncate(if reset { 33 } else { 2083 });
+    } else {
+        let forced: Vec<usize> = serde_json::from_value(plan["forced"].clone()).map_err(err)?;
+        if forced.len() != 8
+            || forced
+                .iter()
+                .any(|t| *t >= 154880 || matches!(t, 154820 | 154827 | 154829))
+        {
+            return Err("expected eight packed continuation inputs".into());
+        }
+        prompt.extend(forced);
+    }
+    Ok(prompt)
+}
+
 #[cfg(pulsar_native_mlx)]
 fn execute(args: &[std::ffi::OsString]) -> R<()> {
     if args.len() != 5 {
@@ -147,15 +186,23 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
     let isolate = args[0] == "--router-pair";
     let sequence = args[0] != "--diagnostic";
     let cold_set = args[0] == "--regression";
-    let greedy = args[0] == "--greedy";
+    let reset = args[0] == "--reset-context";
+    let cutover = args[0] == "--cutover";
+    let long = reset || cutover || args[0] == "--context";
+    let profile = args[0] == "--profile";
+    let timed = args[0] == "--timed" || profile;
+    let greedy = args[0] == "--greedy" || timed;
     let teacher = args[0] == "--teacher";
-    let compact = cold_set || greedy || teacher;
+    let compact = long || cold_set || greedy || teacher;
     let mut limit = 0;
     let mut capture_state = false;
     let mut prefill = 0;
     let mut probe = false;
     let mut tokens: Vec<usize> = if isolate {
         Vec::new()
+    } else if long {
+        prefill = 2791;
+        context(&read_json(Path::new(&args[1]), 64 << 10)?, reset, cutover)?
     } else if greedy || teacher {
         let plan = read_json(Path::new(&args[1]), 64 << 10)?;
         limit = serde_json::from_value(plan["count"].clone()).map_err(err)?;
@@ -192,7 +239,9 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
             .parse::<usize>()
             .map_err(err)?]
     };
-    if (!isolate && tokens.is_empty()) || tokens.len() > 2048 || tokens.iter().any(|t| *t >= 154880)
+    if (!isolate && tokens.is_empty())
+        || (!long && tokens.len() > 2048)
+        || tokens.iter().any(|t| *t >= 154880)
     {
         return Err("invalid text sequence".into());
     }
@@ -235,6 +284,7 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
             compact: false,
             capture_state: false,
             trace_kda0: false,
+            cancel: false,
             out,
             files: Default::default(),
             routes: vec![],
@@ -262,25 +312,93 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
         let index = json!({"inputs":sha256_hex(&raw),"files":sink.files,"layer":10,"close":close});
         return sink.file("index.json", &serde_json::to_vec(&index).map_err(err)?);
     }
-    let prompt_id = sha256_hex(
-        &serde_json::to_vec(
-            &tokens[..if greedy || teacher {
-                prefill + 1
-            } else {
-                tokens.len()
-            }],
+    let prompt_id = if long {
+        CONTEXT_ID.to_string()
+    } else {
+        sha256_hex(
+            &serde_json::to_vec(
+                &tokens[..if greedy || teacher {
+                    prefill + 1
+                } else {
+                    tokens.len()
+                }],
+            )
+            .map_err(err)?,
         )
-        .map_err(err)?,
-    );
+    };
     let mut state = graph::DecodeState::serving(prefill);
+    if reset {
+        // Abort after mutating the first two layers. A dirty continuation
+        // must be refused before the provider can read anything else.
+        ffi::verify_abi()?;
+        let mut device = provider::Metal::open_prompt(source, snapshot, &witness, tokens.len())?;
+        device.rows = Some(provider::RowCache::default());
+        let mut sinks: Vec<_> = tokens
+            .iter()
+            .map(|_| Sink {
+                compact: true,
+                ..Sink::default()
+            })
+            .collect();
+        sinks[0].cancel = true;
+        let check = (|| -> R<()> {
+            let cancelled = graph::append(&mut device, &mut sinks, &tokens, &mut state);
+            if let Some(e) = cancelled
+                .as_ref()
+                .err()
+                .filter(|e| e.as_str() != "cooperative prefill cancellation")
+            {
+                return Err(e.clone());
+            }
+            if cancelled.is_ok() {
+                return Err("expected cooperative cancellation".into());
+            }
+            let mut sink = Sink {
+                compact: true,
+                ..Sink::default()
+            };
+            let decode = graph::decode(&mut device, &mut sink, tokens[0], &mut state);
+            let retry = graph::append(&mut device, &mut sinks, &tokens, &mut state);
+            if decode.err().as_deref() != Some("reset required after interrupted append")
+                || retry.err().as_deref() != Some("reset required after interrupted append")
+            {
+                return Err("dirty continuation".into());
+            }
+            Ok(())
+        })();
+        let (_, close) = device.finish_after(check)?;
+        state.reset();
+        let mut mark = Sink {
+            out: out.clone(),
+            ..Sink::default()
+        };
+        mark.file(
+            "reset.json",
+            &serde_json::to_vec(
+                &json!({"cancel":"layer 1 attention.output", "dirty_append_rejected":true,
+                 "dirty_decode_rejected":true,"close":close,"reset":true}),
+            )
+            .map_err(err)?,
+        )?;
+    }
     let mut cache = sequence.then(provider::RowCache::default);
     let prompt_length = tokens.len();
     let mut position = 0;
+    let mut timings = Vec::new();
+    let epoch = std::time::Instant::now();
+    let mut previous = 0;
     while position < tokens.len() {
         if cold_set {
             state = graph::DecodeState::default();
         }
-        let count = if position == 0 && prefill > 1 {
+        let count = if long {
+            APPENDS
+                .iter()
+                .copied()
+                .find(|&end| end > position)
+                .unwrap_or(position + 1)
+                - position
+        } else if position == 0 && prefill > 1 {
             prefill
         } else {
             1
@@ -288,7 +406,7 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
         let chunk = &tokens[position..position + count];
         let mut sinks = Vec::with_capacity(count);
         for i in position..position + count {
-            let dest = if sequence {
+            let dest = if sequence && !timed {
                 let dir = out.join(format!("p{i:04}"));
                 fs::create_dir(&dir).map_err(err)?;
                 dir
@@ -304,7 +422,12 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
                     prompt_id.clone()
                 },
                 compact: compact && !(probe && i == 210),
-                capture_state,
+                capture_state: if long {
+                    matches!(i, 32 | 2046 | 2050 | 2082 | 2791..=2799)
+                } else {
+                    capture_state && !timed
+                },
+                cancel: false,
                 trace_kda0: probe && matches!(i, 148 | 209),
                 out: dest,
                 files: Default::default(),
@@ -313,6 +436,7 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
             });
         }
         ffi::verify_abi()?;
+        let wall_start = std::time::Instant::now();
         let mut device = if count > 1 {
             provider::Metal::open_prompt(source, snapshot, &witness, chunk.len())?
         } else {
@@ -320,9 +444,16 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
         };
         let start = std::time::Instant::now();
         device.rows = cache.take();
+        if let Some(c) = device.rows.as_mut() {
+            c.profile = profile;
+        }
         let batch = if count > 1 {
             println!("batched prompt start {count}");
-            graph::prefill(&mut device, &mut sinks, chunk, &mut state)
+            if long {
+                graph::append(&mut device, &mut sinks, chunk, &mut state)
+            } else {
+                graph::prefill(&mut device, &mut sinks, chunk, &mut state)
+            }
         } else {
             graph::decode(&mut device, &mut sinks[0], chunk[0], &mut state).map(|one| vec![one])
         };
@@ -335,21 +466,33 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
                 if row.len() != 154880 || sink.routes.len() != 42 {
                     return Err("incomplete diagnostic".into());
                 }
-                sink.floats("logits.f32", &row)?;
-                sink.file("winner.u32", &(id as u32).to_le_bytes())?;
+                if !timed && (!long || sink.capture_state) {
+                    sink.floats("logits.f32", &row)?;
+                    sink.file("winner.u32", &(id as u32).to_le_bytes())?;
+                }
                 ids.push(id);
             }
             Ok(ids)
         });
         let elapsed = start.elapsed().as_nanos() as u64;
         cache = device.rows.take();
-        if let Some(c) = cache.as_mut() {
-            println!("row times ns [load, experts, heads, dense] {:?}", c.times);
-            c.times = [0; 4];
-        }
+        let stages = cache.as_mut().map(|c| c.take_profile());
+        let closing = std::time::Instant::now();
         let mut shutdown = false;
         let finished = device.finish_with_closeout(result, |status| shutdown = status.is_ok());
-        for (j, sink) in sinks.iter_mut().enumerate() {
+        let close_ns = closing.elapsed().as_nanos() as u64;
+        let wall_ns = wall_start.elapsed().as_nanos() as u64;
+        let completed = epoch.elapsed().as_nanos() as u64;
+        if timed {
+            let (ids, receipt) = finished.as_ref().map_err(|e| e.clone())?;
+            let ties: Vec<_> = sinks.iter().flat_map(|s| s.ties.iter()).collect();
+            timings.push(json!({"start":position,"count":count,"winners":ids,"input":chunk,
+                "complete_to_complete_ns":completed-previous,"completed_ns":completed,
+                "wall_ns":wall_ns,"compute_window_ns":elapsed,"close_ns":close_ns,"stages":stages,
+                "prompt_id":prompt_id,"exact_tie_count":ties.len(),"exact_ties":ties,"close":receipt}));
+        }
+        previous = completed;
+        for (j, sink) in sinks.iter_mut().enumerate().filter(|_| !timed) {
             let mut index = json!({"mode": if cfg!(pulsar_diagnostic) {"diagnostic"} else {"native"}, "exact_tie_count":sink.ties.len(), "exact_ties":sink.ties, "prompt_id":sink.prompt_id,"position":position+j,"input_id":chunk[j],
                 "shutdown_ok":shutdown, "complete":finished.is_ok(), "routes":sink.routes,
                 "vectors":"little-endian float32 flattened", "files":sink.files});
@@ -385,6 +528,9 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
                     continue;
                 }
             };
+            if timed {
+                sink.file("timing.json", &serde_json::to_vec(&timings).map_err(err)?)?;
+            }
             sink.file(
                 "stop.json",
                 &serde_json::to_vec(&json!({"reason":stop,"positions":position+1-prompt_length}))
@@ -404,15 +550,38 @@ pub fn run() -> R<()> {
             || x == "--regression"
             || x == "--teacher"
             || x == "--greedy"
+            || x == "--timed"
+            || x == "--profile"
+            || x == "--cutover"
+            || x == "--context"
+            || x == "--reset-context"
     }) {
         return execute(&args);
     }
-    Err("expected --teacher, --greedy, --decode or --regression".into())
+    Err("expected a sequence, context or timing mode".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn context_schedule_includes_every_head_and_eight_single_steps() {
+        let mut start = 0;
+        for end in APPENDS {
+            let n = end - start;
+            assert!(if end < 2792 {
+                (2..=255).contains(&n)
+            } else {
+                n == 1
+            });
+            start = end;
+        }
+        for length in [33, 2047, 2051, 2083] {
+            assert!(APPENDS.contains(&length));
+        }
+        assert_eq!(start, 2792);
+        assert!(context(&json!({"prompt":vec![0;2792]}), false, false).is_err());
+    }
     struct ProviderChoice {
         ids: Vec<usize>,
         dc: bool,

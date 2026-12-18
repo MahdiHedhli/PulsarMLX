@@ -73,9 +73,33 @@ pub struct RowCache {
     blocks: std::collections::HashMap<(String, Option<usize>, usize), (u64, [Vec<u8>; 3])>,
     bytes: usize,
     clock: u64,
-    pub times: [u64; 4],
+    pub profile: bool,
+    counters: [u64; 14],
 }
 impl RowCache {
+    fn start(&self) -> Option<std::time::Instant> {
+        self.profile.then(std::time::Instant::now)
+    }
+    fn add(&mut self, i: usize, t: Option<std::time::Instant>) {
+        if let Some(t) = t {
+            self.counters[i] += t.elapsed().as_nanos() as u64;
+        }
+    }
+    // Read and copy are subsets of block acquisition. Projection timings
+    // include host conversion and synchronization, not just device work.
+    pub fn take_profile(&mut self) -> Option<serde_json::Value> {
+        if !self.profile {
+            return None;
+        }
+        let t = std::mem::take(&mut self.counters);
+        Some(
+            serde_json::json!({"block_ns":t[0],"expert_ns":t[1],"head_ns":t[2],"dense_ns":t[3],
+            "tile_read_ns":t[4],"assemble_ns":t[5],"partition_ns":t[6],"router_aux_ns":t[7],
+            "miss_bytes":t[8],"blocks":t[9],"misses":t[10],"affine4_setup_ns":t[11],
+            "affine4_apply_wait_ns":t[12],"import8_ns":t[13],"cache_bytes":self.bytes}),
+        )
+    }
+
     fn project(
         &mut self,
         source: &FlashRows,
@@ -97,7 +121,10 @@ impl RowCache {
             let key = (path.to_owned(), group, row);
             let n = (m.rows - row).min(SIZE);
             self.clock += 1;
-            let begin = std::time::Instant::now();
+            let begin = self.start();
+            if self.profile {
+                self.counters[9] += 1;
+            }
             if !self.blocks.contains_key(&key) {
                 let weight_len = n * m.cols * m.bits as usize / 8;
                 let coeff_len = n * (m.cols / 64) * 2;
@@ -118,23 +145,34 @@ impl RowCache {
                     Vec::with_capacity(coeff_len),
                 ];
                 for off in (0..n).step_by(MAX_ROWS) {
+                    let start = self.start();
                     let tile = source
                         .tile(m, row + off, (n - off).min(MAX_ROWS))
                         .map_err(err)?;
+                    self.add(4, start);
+                    let stamp = self.start();
                     for (dst, src) in blocks.iter_mut().zip(tile) {
                         dst.extend_from_slice(&src);
                     }
+                    self.add(5, stamp);
                 }
                 if blocks.iter().map(Vec::len).sum::<usize>() != need {
                     return Err("block geometry".into());
                 }
                 self.blocks.insert(key.clone(), (self.clock, blocks));
                 self.bytes += need;
+                if self.profile {
+                    self.counters[8] += need as u64;
+                    self.counters[10] += 1;
+                }
             }
             let (stamp, [pw, sc, bi]) = self.blocks.get_mut(&key).unwrap();
             *stamp = self.clock;
-            self.times[0] += begin.elapsed().as_nanos() as u64;
-            let compute = std::time::Instant::now();
+            let compute = begin.map(|start| {
+                let t = std::time::Instant::now();
+                self.counters[0] += (t - start).as_nanos() as u64;
+                t
+            });
             result.extend(oriented_tile(
                 ctx,
                 m.cols,
@@ -145,6 +183,7 @@ impl RowCache {
                 bi,
                 Some(x),
                 transpose,
+                self.profile.then_some(&mut self.counters),
             )?);
             let i = if m.bits == 4 {
                 1
@@ -153,7 +192,7 @@ impl RowCache {
             } else {
                 3
             };
-            self.times[i] += compute.elapsed().as_nanos() as u64;
+            self.add(i, compute);
         }
         Ok(result)
     }
@@ -306,6 +345,9 @@ fn finish_context(
 
 #[derive(Default)]
 struct AffineEvents {
+    timer: Option<std::time::Instant>,
+    setup: u64,
+    apply_wait: u64,
     primary: Option<String>,
     cleanup_failed: bool,
 }
@@ -333,11 +375,24 @@ unsafe extern "C" fn affine_event(
         }
         return 4;
     }
+    // release_retained_affine4 only emits cleanup events, handled above.
+    if state.is_null() {
+        return 4;
+    }
+    // SAFETY: all non-cleanup notifications borrow this invocation's events.
+    let e = unsafe { &mut *state.cast::<AffineEvents>() };
+    if let Some(t) = e.timer {
+        if name.starts_with("mlx_fast_metal_kernel_config_set_thread_group(") {
+            e.setup = t.elapsed().as_nanos() as u64;
+        } else if name == "mlx_synchronize(s)" {
+            e.apply_wait = (t.elapsed().as_nanos() as u64).saturating_sub(e.setup);
+        }
+    }
     let message = native::affine_operation_message();
     if status == 0 && message.is_none() {
         return 0;
     }
-    let error = unsafe { &mut (*state.cast::<AffineEvents>()).primary };
+    let error = &mut e.primary;
     if error.is_none() {
         let message = message.map(|m| format!(": {m}")).unwrap_or_default();
         *error = Some(format!(
@@ -367,6 +422,7 @@ impl Provider for Metal {
             }
             let weights = decode(&dt, &raw)?;
             let mut y = vec![0.; 288];
+            let start = self.rows.as_ref().and_then(RowCache::start);
             // SAFETY: self.ctx owns this same-thread stream for the synchronous
             // call; aux borrows it without retaining or freeing it.
             if unsafe {
@@ -383,6 +439,9 @@ impl Provider for Metal {
             } != 0
             {
                 return Err("native F32 router".into());
+            }
+            if let Some(c) = self.rows.as_mut() {
+                c.add(7, start);
             }
             return Ok(y);
         }
@@ -460,10 +519,15 @@ impl Provider for Metal {
             Some(&x),
             true,
             rows.len(),
+            None,
         )?;
         if let Some(cache) = self.rows.as_mut() {
-            cache.times[0] += (started - load).as_nanos() as u64;
-            cache.times[3] += started.elapsed().as_nanos() as u64;
+            if cache.profile {
+                cache.counters[0] += (started - load).as_nanos() as u64;
+            }
+            if cache.profile {
+                cache.counters[3] += started.elapsed().as_nanos() as u64;
+            }
         }
         Ok(result)
     }
@@ -495,10 +559,26 @@ impl Provider for Metal {
         }
         let [pw, sc, bi] = blocks;
         let ready = std::time::Instant::now();
-        let y = native_tile(&self.ctx, D, 8, N, &pw, &sc, &bi, Some(input), true, count)?;
+        let y = native_tile(
+            &self.ctx,
+            D,
+            8,
+            N,
+            &pw,
+            &sc,
+            &bi,
+            Some(input),
+            true,
+            count,
+            None,
+        )?;
         if let Some(cache) = self.rows.as_mut() {
-            cache.times[0] += (ready - started).as_nanos() as u64;
-            cache.times[3] += ready.elapsed().as_nanos() as u64;
+            if cache.profile {
+                cache.counters[0] += (ready - started).as_nanos() as u64;
+            }
+            if cache.profile {
+                cache.counters[3] += ready.elapsed().as_nanos() as u64;
+            }
         }
         Ok(y)
     }
@@ -525,6 +605,7 @@ impl Provider for Metal {
         }
         let a: Vec<_> = c.iter().map(|x| -*x).collect();
         let mut out = [0u32; 8];
+        let start = self.rows.as_ref().and_then(RowCache::start);
         // SAFETY: self.ctx remains live on its owning thread throughout aux.
         if unsafe {
             studio017_aux(
@@ -541,6 +622,9 @@ impl Provider for Metal {
         {
             return Err("native router partition".into());
         }
+        if let Some(c) = self.rows.as_mut() {
+            c.add(6, start);
+        }
         Ok(out.iter().map(|&i| i as usize).collect())
     }
 }
@@ -555,7 +639,7 @@ pub(crate) fn copied_tile(
     bi: &[u8],
     x: Option<&[f32]>,
 ) -> R<Vec<f32>> {
-    oriented_tile(ctx, cols, bits, n, pw, sc, bi, x, true)
+    oriented_tile(ctx, cols, bits, n, pw, sc, bi, x, true, None)
 }
 
 fn oriented_tile(
@@ -568,6 +652,7 @@ fn oriented_tile(
     bi: &[u8],
     x: Option<&[f32]>,
     transpose: bool,
+    timing: Option<&mut [u64; 14]>,
 ) -> R<Vec<f32>> {
     if !matches!(bits, 4 | 8)
         || n == 0
@@ -597,7 +682,10 @@ fn oriented_tile(
         if ctx.has_deferred_release() {
             return Err("unconfirmed prior affine4 stream completion".into());
         }
-        let mut events = AffineEvents::default();
+        let mut events = AffineEvents {
+            timer: timing.as_ref().map(|_| std::time::Instant::now()),
+            ..Default::default()
+        };
         let mut retained = std::ptr::null_mut();
         let rc = unsafe {
             studio017_affine4_checked_v2(
@@ -614,6 +702,10 @@ fn oriented_tile(
                 &mut retained,
             )
         };
+        if let Some(c) = timing {
+            c[11] += events.setup;
+            c[12] += events.apply_wait;
+        }
         if !retained.is_null() {
             // SAFETY: the C bridge transferred ownership to the prechecked
             // single slot on the same-thread context. Release needs a successful drain.
@@ -635,7 +727,7 @@ fn oriented_tile(
             &out.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
         );
     }
-    native_tile(ctx, cols, bits, n, pw, sc, bi, x, transpose, 1)
+    native_tile(ctx, cols, bits, n, pw, sc, bi, x, transpose, 1, timing)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -650,6 +742,7 @@ fn native_tile(
     x: Option<&[f32]>,
     transpose: bool,
     batch: usize,
+    timing: Option<&mut [u64; 14]>,
 ) -> R<Vec<f32>> {
     let reduction = if transpose { cols } else { n };
     if batch == 0
@@ -663,11 +756,15 @@ fn native_tile(
     {
         return Err("invalid native projection batch".into());
     }
+    let start = timing.as_ref().map(|_| std::time::Instant::now());
     let w = ctx
         .import(Dtype::U32, &[n, cols * bits as usize / 32], pw)
         .map_err(err)?;
     let scale = ctx.import(Dtype::BF16, &[n, cols / 64], sc).map_err(err)?;
     let bias = ctx.import(Dtype::BF16, &[n, cols / 64], bi).map_err(err)?;
+    if let (Some(c), Some(t)) = (timing, start) {
+        c[13] += t.elapsed().as_nanos() as u64;
+    }
     let z = if let Some(x) = x {
         let mut raw = Vec::with_capacity(x.len() * 2);
         for t in x {
