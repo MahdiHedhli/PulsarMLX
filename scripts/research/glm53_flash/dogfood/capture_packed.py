@@ -211,6 +211,104 @@ def isolated_gate(lm, mx, np, plan, dest):
         json.dump(dict(inputs=plan["sha256"], files=files, layer=10), out, sort_keys=True)
 
 
+def focus_control(lm, mx, np, tokens, dest, carry):
+    """Isolate the observed head-31 key edge and the first layer-0 input jump."""
+    from glm53_flash_mlx.glm5_next import language as lang
+    checked(lang, "language")
+    layer = lm.model.layers[0]
+    assert len(tokens) == 211 and layer.is_linear
+    def witness(pos):
+        raw = read_bytes(pos)
+        a = np.frombuffer(raw, "<f4")
+        assert a.size == 1163328 and np.isfinite(a).all()
+        return a
+    checks = dict(line.split() for line in (carry / "stdout.jsonl").read_text().splitlines()
+                  if len(line.split()) == 2 and line.split()[0].isdigit())
+    def read_bytes(pos):
+        raw = (carry / "rows" / f"{pos}.f32").read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == checks[str(pos)]
+        return raw
+    def save(name, arr):
+        x = np.asarray(arr.astype(mx.float32), dtype="<f4").reshape(-1)
+        assert np.isfinite(x).all()
+        raw = x.tobytes()
+        with (dest / (name + ".f32")).open("xb") as f:
+            f.write(raw)
+        print(name, hashlib.sha256(raw).hexdigest(), flush=True)
+        return x
+
+    h = lm.model.embed_tokens(mx.array([[tokens[202]]], dtype=mx.int32))
+    x = mx.contiguous(mx.broadcast_to(h[:, :, None, :], (1, 1, 4, 4096)))
+    xc, post, comb = layer.attn_hc(x)
+    y = layer.input_layernorm(xc)
+    mx.eval(h, xc, post, comb, y)
+    assert np.array_equal(save("normalized", y), witness(202)[:4096])
+    save("collapsed", xc)
+    save("embedding", h)
+    save("post", post)
+    save("comb", comb)
+
+    prev, row = witness(166), witness(167)
+    # Three stored history taps, then the newest raw projection.
+    raw = np.concatenate([prev[4096:77824], row[53248:77824]])
+    z = mx.array(raw.reshape(1, 4, 24576), dtype=mx.bfloat16)
+    pre = layer.self_attn.conv1d(z)
+    k = lang.nn.silu(pre)[..., 8192:16384].reshape(1, 1, 64, 128)
+    kk = lang._l2norm(k.astype(mx.float32)).astype(mx.bfloat16)
+    mx.eval(pre, k, kk)
+    assert np.array_equal(save("k", kk), row[86016:94208])
+    save("raw_k", pre[..., 8192:16384])
+    save("silu_k", k)
+
+
+def carry_control(lm, mx, np, tokens, dest):
+    """Only layer-zero KDA on the existing M history. No logits or grading."""
+    from glm53_flash_mlx.glm5_next import language as lang
+    from mlx_vlm.models import gated_delta as delta
+    checked(lang, "language")
+    checked(delta, "delta")
+    layer = lm.model.layers[0]
+    assert layer.is_linear and layer.self_attn.fuse_in and len(tokens) == 211
+    cache = lm.make_cache()[0]
+    emb = lm.model.embed_tokens
+    current = {}
+    original = delta.gated_delta_kernel
+    counts = []
+    def capture(q, k, v, g, beta, state, *rest, **kw):
+        counts.append(q.shape[1])
+        if q.shape[1] == 1:
+            current.update(q=q, k=k, v=v, decay=g, beta=beta)
+        return original(q, k, v, g, beta, state, *rest, **kw)
+    delta.gated_delta_kernel = capture
+    try:
+        for j in range(147, 211):
+            # The first packed embedding call takes all 149 real prompt IDs.
+            h = emb(mx.array([tokens[:149] if j == 147 else [tokens[j]]], dtype=mx.int32))
+            if j == 147:
+                h = h[:, :148]
+            x = mx.contiguous(mx.broadcast_to(h[:, :, None, :], (1, h.shape[1], 4, 4096)))
+            inp = layer.input_layernorm(layer.attn_hc(x)[0])
+            current.clear()
+            y = layer.self_attn(inp, lang.create_ssm_mask(h, cache), cache)
+            mx.eval(cache.state, y)
+            if j == 147:
+                continue
+            assert counts[-1] == 1 and len(current) == 5
+            values = [inp, cache[0], current["q"], current["k"], current["v"],
+                      current["beta"], current["decay"], cache[1], y]
+            assert [a.size for a in values] == [4096,73728,8192,8192,8192,64,8192,1048576,4096]
+            assert all(a.dtype == (mx.float32 if k in (6,7) else mx.bfloat16)
+                       for k,a in enumerate(values))
+            data = b"".join(np.asarray(a.astype(mx.float32),dtype="<f4").tobytes() for a in values)
+            assert np.isfinite(np.frombuffer(data, "<f4")).all()
+            with (dest / f"{j}.f32").open("xb") as fp:
+                fp.write(data)
+            print(j, hashlib.sha256(data).hexdigest(), flush=True)
+        assert counts == [148] + [1] * 63
+    finally:
+        delta.gated_delta_kernel = original
+
+
 def forget_control(lm, mx, np, prompt, dest):
     """Isolate one prefill projection. Do not grade the resulting state."""
     from glm53_flash_mlx.glm5_next import language as lang
@@ -409,6 +507,11 @@ def generate(mx, mode, plan, dest, site, pack):
             assert plan["serving_prefill"] and history["prefill"] == len(prompt)-1 == 148
             assert not set(terminal).intersection(history["tokens"][:62])
         lm = model.language_model
+        if probe and plan.get("focus_carry"):
+            return focus_control(lm, mx, np, prompt + history["tokens"][:62], dest,
+                                 Path(plan["focus_carry"]))
+        if probe and plan.get("carry_control"):
+            return carry_control(lm, mx, np, prompt + history["tokens"][:62], dest)
         if probe and plan.get('forget_control'):
             return forget_control(lm, mx, np, prompt, dest)
         if probe and plan.get('output_control'):
