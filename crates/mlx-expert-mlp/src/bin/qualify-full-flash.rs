@@ -19,6 +19,8 @@ mod native;
 #[cfg(pulsar_native_mlx)]
 #[path = "../full_flash/provider.rs"]
 mod provider;
+#[cfg(pulsar_native_mlx)]
+const SEQUENCE_ENTRY: bool = cfg!(pulsar_diagnostic);
 fn main() {
     #[cfg(all(pulsar_native_mlx, not(test)))]
     if let Err(e) = child::run() {

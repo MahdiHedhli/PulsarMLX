@@ -123,6 +123,11 @@ impl graph::Witness for Sink {
                 "tied_ids":tied,"selected_tied":chosen,"provider_ids":ids}),
             );
         }
+        // Legacy sequence diagnostics also expose the exact-zero file.
+        #[cfg(pulsar_diagnostic)]
+        if self.compact && gap == 0. {
+            self.floats(&format!("{l:02}.route.gap.f32"), &[gap])?;
+        }
         if !self.compact {
             let words: Vec<_> = ids.iter().flat_map(|k| (*k as u32).to_le_bytes()).collect();
             self.file(&format!("{l:02}.route.ids.u32"), &words)?;

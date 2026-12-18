@@ -251,7 +251,11 @@ fn finish_context(
     drop(ctx);
     // SAFETY: the linked MLX C ABI takes no arguments. Only release the
     // current child's cache, after synchronization and context drop.
-    let cache_status = unsafe { mlx_clear_cache() };
+    let cache_status = if crate::SEQUENCE_ENTRY {
+        unsafe { mlx_clear_cache() }
+    } else {
+        0
+    };
     native::drain_residual_error("studio017 teardown");
     let (live, freed) = native::handle_census();
     let messages = native::handler_messages();
@@ -349,8 +353,8 @@ unsafe extern "C" fn affine_event(
 
 impl Provider for Metal {
     fn allow_cutoff_ties(&self) -> bool {
-        // Historical cold qualification never owns a sequence cache.
-        self.rows.is_some() || cfg!(pulsar_diagnostic)
+        // Membership policy belongs to the entry point, independent of cache ownership.
+        crate::SEQUENCE_ENTRY
     }
     fn linear(&mut self, path: &str, g: Option<usize>, x: &[f32]) -> R<Vec<f32>> {
         if path.ends_with(".mlp.gate") {

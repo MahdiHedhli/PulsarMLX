@@ -12,6 +12,8 @@ mod native;
 #[cfg(pulsar_native_mlx)]
 #[path = "../full_flash/provider.rs"]
 mod provider;
+#[cfg(pulsar_native_mlx)]
+const SEQUENCE_ENTRY: bool = true;
 #[cfg(any(test, pulsar_native_mlx))]
 #[path = "../full_flash/sequence.rs"]
 mod sequence;
