@@ -10,6 +10,9 @@
 //! ponytail: hand-rolled HTTP/1.1 on TcpListener; an async framework
 //! buys nothing for a sequential localhost server.
 
+#[cfg(any(target_os = "linux", test))]
+mod request;
+
 #[cfg(not(target_os = "linux"))]
 fn main() {
     eprintln!("pulsar-serve requires Linux + CUDA");
@@ -89,7 +92,7 @@ fn kv_format() -> String {
 
 #[cfg(target_os = "linux")]
 fn run() -> engine::Result {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::Write;
 
     let mut model_path = None;
     let mut port = 11435u16;
@@ -163,13 +166,17 @@ fn run() -> engine::Result {
         None
     };
 
-    // Host values a browser may legitimately reach us on, or None on a
-    // network bind where any name is fair game (see allowed_hosts).
-    let allowed_hosts = allowed_hosts(&host, port);
-
     let listener = std::net::TcpListener::bind((host.as_str(), port))?;
+    let policy = request::Policy::new(
+        listener.local_addr().ok(),
+        &host,
+        std::env::var("PULSAR_ALLOWED_HOSTS").ok().as_deref(),
+    );
+    if !policy.admin_enabled() {
+        eprintln!("pulsar-serve: MCP server creation and deletion disabled (requires a loopback listener)");
+    }
     eprintln!("pulsar-serve: listening on http://{host}:{port}  (web UI at /, API at /v1)");
-    if allowed_hosts.is_none() {
+    if !policy.filters_hosts() {
         eprintln!(
             "pulsar-serve: reachable from other machines - Host allowlist off, and there is no \
              auth here. Keep it to a trusted network, or set PULSAR_ALLOWED_HOSTS=name:{port} to \
@@ -214,83 +221,14 @@ fn run() -> engine::Result {
         // the accept loop is sequential: a half-open socket that never
         // sends its body would block EVERY later request forever (a
         // client retry storm during a restart left exactly that ghost)
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(120)));
+        if stream.set_read_timeout(Some(request::READ_LIMIT)).is_err()
+            || stream.set_write_timeout(Some(std::time::Duration::from_secs(120))).is_err()
+        {
+            continue;
+        }
         request_id += 1;
-        let result = (|| -> engine::Result {
-            let mut reader = BufReader::new(stream.try_clone()?);
-            let mut request_line = String::new();
-            reader.read_line(&mut request_line)?;
-            let mut parts = request_line.split_whitespace();
-            let method = parts.next().unwrap_or("").to_owned();
-            let path = parts.next().unwrap_or("").to_owned();
-
-            let mut content_length = 0usize;
-            let mut origin: Option<String> = None;
-            let mut host_hdr: Option<String> = None;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line)?;
-                let line = line.trim();
-                if line.is_empty() {
-                    break;
-                }
-                let lower = line.to_ascii_lowercase();
-                if let Some(v) = lower.strip_prefix("content-length:") {
-                    content_length = v.trim().parse().unwrap_or(0);
-                } else if let Some(v) = lower.strip_prefix("origin:") {
-                    origin = Some(v.trim().to_string());
-                } else if let Some(v) = lower.strip_prefix("host:") {
-                    host_hdr = Some(v.trim().to_string());
-                }
-            }
-            let mut body = vec![0u8; content_length];
-            reader.read_exact(&mut body)?;
-
-            // DNS-rebinding guard, checked on EVERY method. An attacker who
-            // points evil.example at 127.0.0.1 makes the browser treat us as
-            // same-origin: it sends Origin AND Host both reading
-            // "evil.example", so an Origin==Host test passes and the page can
-            // read our replies (/mcp/status returns server configs, /models/
-            // list returns paths). Only the Host allowlist catches this.
-            if !host_allowed(host_hdr.as_deref(), allowed_hosts.as_ref()) {
-                eprintln!(
-                    "pulsar-serve: rejected unrecognized Host {} on {path} (allowed: {}) - \
-                     to reach this server from another machine start it with --host 0.0.0.0, \
-                     or add the name via PULSAR_ALLOWED_HOSTS",
-                    host_hdr.as_deref().unwrap_or("-"),
-                    allowed_hosts.as_ref().map(|v| v.join(", ")).unwrap_or_default()
-                );
-                return respond_json(
-                    &mut stream,
-                    403,
-                    &serde_json::json!({"error": {"message": "unrecognized Host header"}}),
-                );
-            }
-            // CSRF guard. Every POST here mutates server state, and
-            // /mcp/server spawns an arbitrary process (stdio transport) -
-            // so a drive-by page was one `fetch` away from code execution:
-            // a text/plain POST is a CORS "simple request" (no preflight),
-            // so the browser sends it to 127.0.0.1 and the side effect
-            // lands even though the attacker never reads the response.
-            // Browsers always attach Origin to cross-site POSTs; non-browser
-            // clients (curl, the OpenAI SDKs, Claude Code) send none. So:
-            // no Origin -> allow, Origin matching Host -> allow (our own
-            // web UI), anything else -> 403.
-            if method == "POST" && !origin_ok(origin.as_deref(), host_hdr.as_deref()) {
-                eprintln!(
-                    "pulsar-serve: rejected cross-origin POST {path} (origin {}, host {})",
-                    origin.as_deref().unwrap_or("-"),
-                    host_hdr.as_deref().unwrap_or("-")
-                );
-                return respond_json(
-                    &mut stream,
-                    403,
-                    &serde_json::json!({"error": {"message": "cross-origin request rejected"}}),
-                );
-            }
-
-            match (method.as_str(), path.as_str()) {
+        let result = request::handle_one(&mut stream, &policy, |mut stream, method, path, body| -> engine::Result {
+            match (method, path) {
                 ("GET", "/") | ("GET", "/index.html") => {
                     respond_bytes(&mut stream, 200, "text/html; charset=utf-8", WEBUI_HTML.as_bytes())
                 }
@@ -702,7 +640,7 @@ fn run() -> engine::Result {
                         &serde_json::json!({"error": {"message": "--webui-mcp-proxy not enabled"}}),
                     ),
                 },
-                ("POST", "/mcp/server") => match &mcp {
+                ("POST", request::UPSERT) => match &mcp {
                     Some(m) => {
                         let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
                         let name = v["name"].as_str().unwrap_or("").to_string();
@@ -726,7 +664,7 @@ fn run() -> engine::Result {
                         &serde_json::json!({"error": {"message": "--webui-mcp-proxy not enabled"}}),
                     ),
                 },
-                ("POST", "/mcp/server/delete") => match &mcp {
+                ("POST", request::DELETE) => match &mcp {
                     Some(m) => {
                         let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
                         if let Some(name) = v["name"].as_str() {
@@ -760,13 +698,14 @@ fn run() -> engine::Result {
                     &serde_json::json!({"error": {"message": "not found"}}),
                 ),
             }
-        })();
+        });
         if let Err(e) = result {
             eprintln!("pulsar-serve: request failed: {e}");
             let _ = stream.write_all(
                 b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n",
             );
         }
+        drop(stream);
         // persist the prefill investment once it has grown meaningfully;
         // a save costs seconds, a lost prefix costs a 20-40 min re-prefill
         if let Some(pp) = &prefix_path {
@@ -786,160 +725,6 @@ fn run() -> engine::Result {
         }
     }
     Ok(())
-}
-
-/// True when the bind address keeps the server off the network entirely.
-/// Only then is a Host allowlist both safe to impose and worth imposing.
-#[cfg(target_os = "linux")]
-fn is_loopback_bind(bind_host: &str) -> bool {
-    matches!(bind_host, "localhost" | "::1" | "[::1]") || bind_host.starts_with("127.")
-}
-
-/// Host authorities a browser may legitimately reach this server on, or
-/// `None` for "accept any".
-///
-/// The allowlist exists to stop DNS rebinding, and rebinding only buys an
-/// attacker something when the service is otherwise unreachable - i.e. bound
-/// to loopback. A `--host 0.0.0.0` (or LAN IP) bind is an explicit request to
-/// be reachable from other machines under names we cannot enumerate, and
-/// anyone who can rebind can already connect directly, so the list would cost
-/// real usability and buy nothing. Setting PULSAR_ALLOWED_HOSTS forces the
-/// strict path back on regardless of bind, for a public bind that still wants
-/// a fixed set of names.
-#[cfg(target_os = "linux")]
-fn allowed_hosts(bind_host: &str, port: u16) -> Option<Vec<String>> {
-    let explicit = std::env::var("PULSAR_ALLOWED_HOSTS")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    if explicit.is_none() && !is_loopback_bind(bind_host) {
-        return None;
-    }
-    let mut v = vec![
-        format!("127.0.0.1:{port}"),
-        format!("localhost:{port}"),
-        format!("[::1]:{port}"),
-        format!("{bind_host}:{port}"),
-    ];
-    // Browsers omit the port from Host when it is the scheme default.
-    if port == 80 {
-        v.extend([
-            "127.0.0.1".into(),
-            "localhost".into(),
-            "[::1]".into(),
-            bind_host.to_string(),
-        ]);
-    }
-    if let Some(extra) = explicit {
-        v.extend(
-            extra
-                .split(',')
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty()),
-        );
-    }
-    // --host 127.0.0.1 (the default) repeats a loopback entry; keep the log
-    // line readable.
-    v.sort();
-    v.dedup();
-    Some(v)
-}
-
-/// True when the request's `Host` is one we answer to. A missing Host is
-/// allowed (HTTP/1.0 clients omit it); browsers always send one, so a
-/// rebinding attack can never present as absent.
-#[cfg(target_os = "linux")]
-fn host_allowed(host: Option<&str>, allowed: Option<&Vec<String>>) -> bool {
-    let Some(allowed) = allowed else { return true };
-    let Some(h) = host else { return true };
-    let h = h.to_ascii_lowercase();
-    allowed.iter().any(|a| *a == h)
-}
-
-/// True when a POST may proceed: either it carries no `Origin` (every
-/// non-browser client) or its Origin authority equals the `Host` we were
-/// reached on (our own web UI). `Origin: null` - sandboxed iframe, file://
-/// page - is never same-origin, so it falls through to false.
-///
-/// This runs only after host_allowed has confirmed the Host is one of ours,
-/// which is what makes the equality test meaningful: without that, DNS
-/// rebinding satisfies Origin==Host with the attacker's own domain on both
-/// sides.
-///
-/// ponytail: authority string compare, no URL parser. A reverse proxy that
-/// rewrites Host without rewriting Origin still 403s here; PULSAR_ALLOWED_HOSTS
-/// does not cover that case, and the fix would be a matching origin allowlist.
-#[cfg(target_os = "linux")]
-fn origin_ok(origin: Option<&str>, host: Option<&str>) -> bool {
-    let Some(origin) = origin else { return true };
-    let authority = origin
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(origin);
-    match host {
-        Some(h) => !authority.is_empty() && authority == h,
-        None => false,
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::{allowed_hosts, host_allowed, origin_ok};
-
-    #[test]
-    fn rebinding_guard() {
-        // Default loopback bind: the allowlist is on, because that is the
-        // case where rebinding reaches something the attacker otherwise
-        // could not.
-        let allowed = allowed_hosts("127.0.0.1", 11435);
-        assert!(allowed.is_some());
-        let a = allowed.as_ref();
-        // the ways we are actually reached
-        assert!(host_allowed(Some("127.0.0.1:11435"), a));
-        assert!(host_allowed(Some("localhost:11435"), a));
-        assert!(host_allowed(Some("LocalHost:11435"), a)); // Host is case-insensitive
-        assert!(host_allowed(None, a)); // HTTP/1.0 client
-        // DNS rebinding: attacker's domain resolved to 127.0.0.1. Origin and
-        // Host agree, so origin_ok alone would have let this through.
-        assert!(origin_ok(Some("http://evil.example:11435"), Some("evil.example:11435")));
-        assert!(!host_allowed(Some("evil.example:11435"), a));
-        // right name, wrong port is a different origin
-        assert!(!host_allowed(Some("127.0.0.1:9999"), a));
-    }
-
-    #[test]
-    fn network_bind_accepts_any_host() {
-        // --host 0.0.0.0 is an explicit request to be reachable under names
-        // we cannot enumerate (LAN IP, mDNS name, Tailscale name). Rebinding
-        // buys an attacker nothing there - they can already connect - so the
-        // allowlist would only break the feature. See issue #20.
-        let wild = allowed_hosts("0.0.0.0", 11435);
-        assert!(wild.is_none());
-        assert!(host_allowed(Some("192.168.1.50:11435"), wild.as_ref()));
-        assert!(host_allowed(Some("desktop.local:11435"), wild.as_ref()));
-        // A specific LAN bind is equally a network bind.
-        assert!(allowed_hosts("192.168.1.50", 11435).is_none());
-        // ...but loopback in any spelling stays strict.
-        assert!(allowed_hosts("localhost", 11435).is_some());
-        assert!(allowed_hosts("127.0.0.53", 11435).is_some());
-    }
-
-    #[test]
-    fn csrf_guard() {
-        // non-browser clients send no Origin at all
-        assert!(origin_ok(None, Some("127.0.0.1:8080")));
-        // our own web UI, served from the same host:port
-        assert!(origin_ok(Some("http://127.0.0.1:8080"), Some("127.0.0.1:8080")));
-        assert!(origin_ok(Some("https://box.tail1234.ts.net"), Some("box.tail1234.ts.net")));
-        // a drive-by page: this is the one that used to reach /mcp/server
-        assert!(!origin_ok(Some("https://evil.example"), Some("127.0.0.1:8080")));
-        // same host, different port is still a different origin
-        assert!(!origin_ok(Some("http://127.0.0.1:9999"), Some("127.0.0.1:8080")));
-        // sandboxed iframe / file:// page
-        assert!(!origin_ok(Some("null"), Some("127.0.0.1:8080")));
-        // malformed / absent Host cannot be matched against
-        assert!(!origin_ok(Some("http://127.0.0.1:8080"), None));
-        assert!(!origin_ok(Some("http://"), Some("127.0.0.1:8080")));
-    }
 }
 
 #[cfg(target_os = "linux")]

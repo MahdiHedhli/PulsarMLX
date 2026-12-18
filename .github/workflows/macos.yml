@@ -66,6 +66,16 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/ci-classification.json"
           cat "$RUNNER_TEMP/ci-classification.json" >> "$GITHUB_STEP_SUMMARY"
+      # Run the production connection handler on Linux without a CUDA build
+      # or an open listener. Only the application dispatch is replaced.
+      - name: Exercise serve HTTP admission on Linux
+        if: steps.route.outputs.mode == 'FULL_NATIVE'
+        run: |
+          set -euo pipefail
+          rustc -Vv
+          rustc --edition=2021 --test crates/serve/src/request.rs -o "$RUNNER_TEMP/serve-admission"
+          sha256sum crates/serve/src/{main,request,request_tests}.rs "$RUNNER_TEMP/serve-admission"
+          "$RUNNER_TEMP/serve-admission" --test-threads=1 --nocapture
 
   evidence-integrity:
     name: Evidence integrity
