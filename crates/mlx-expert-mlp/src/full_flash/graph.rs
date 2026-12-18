@@ -184,7 +184,25 @@ fn dot(x: &[f32], y: &[f32]) -> f32 {
     a[0]
 }
 fn rms(x: &[f32], wt: &[f32]) -> Vec<f32> {
-    let inv = (dot(x, x) / (x.len() as f32) + EPS).sqrt().recip();
+    // Weighted 4096-wide normalization uses 1024 contiguous groups of
+    // four before reducing adjacent partials. Keep the two BF16 edges.
+    // This does not describe the wider unweighted HC projection.
+    let inv = if x.len() == 4096 {
+        let mut sums = [0.0f32; 1024];
+        for (sum, v) in sums.iter_mut().zip(x.chunks_exact(4)) {
+            *sum = v.iter().fold(0f32, |a, &z| z.mul_add(z, a));
+        }
+        let mut width = sums.len() / 2;
+        while width > 0 {
+            for j in 0..width {
+                sums[j] = sums[2 * j] + sums[2 * j + 1];
+            }
+            width /= 2;
+        }
+        f64::from(sums[0] / 4096.0 + EPS).sqrt().recip() as f32
+    } else {
+        (dot(x, x) / x.len() as f32 + EPS).sqrt().recip()
+    };
     x.iter().zip(wt).map(|(a, b)| bf(bf(a * inv) * b)).collect()
 }
 fn norm(p: &mut impl Provider, base: &str, key: &str, x: &[f32]) -> R<Vec<f32>> {
@@ -1056,6 +1074,19 @@ mod tests {
         assert!(selected(&raw, &corrected, &[0, 3], 2).is_err());
         assert!(selected(&raw, &corrected, &[0, 0], 2).is_err());
     }
+    #[test]
+    fn weighted_4096_norm_reduces_contiguous_fours() {
+        let x: Vec<_> = (0u32..4096)
+            .map(|j| {
+                let word = (j.wrapping_mul(2654435761) ^ (1368 * 251141)) % 1600 + 14800;
+                f32::from_bits(word << 16)
+            })
+            .collect();
+        let previous = (dot(&x, &x) / 4096.0 + EPS).sqrt().recip();
+        assert_eq!(bf(x[42] * previous).to_bits(), 0x3db60000);
+        assert_eq!(rms(&x, &[1.0; 4096])[42].to_bits(), 0x3db50000);
+    }
+
     #[test]
     fn kda_l2_uses_adjacent_quads_and_one_inverse_rounding() {
         let mut x: Vec<f32> = (0i32..128)
