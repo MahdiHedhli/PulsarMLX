@@ -68,8 +68,8 @@ fn decode(dtype: &str, bytes: &[u8]) -> R<Vec<f32>> {
 }
 // A sequence owns this cache from its first token through final closeout.
 // Keys never cross a model or process. Retain original per-descriptor reads.
-#[derive(Default)]
 pub struct RowCache {
+    payload_limit: usize,
     blocks: std::collections::HashMap<(String, Option<usize>, usize), (u64, [Vec<u8>; 3])>,
     bytes: usize,
     clock: u64,
@@ -77,6 +77,17 @@ pub struct RowCache {
     counters: [u64; 14],
 }
 impl RowCache {
+    pub fn new(payload_limit: usize) -> Self {
+        Self {
+            payload_limit,
+            blocks: Default::default(),
+            bytes: 0,
+            clock: 0,
+            profile: false,
+            counters: [0; 14],
+        }
+    }
+
     fn start(&self) -> Option<std::time::Instant> {
         self.profile.then(std::time::Instant::now)
     }
@@ -129,7 +140,11 @@ impl RowCache {
                 let weight_len = n * m.cols * m.bits as usize / 8;
                 let coeff_len = n * (m.cols / 64) * 2;
                 let need = weight_len + 2 * coeff_len;
-                while self.bytes + need > (32usize << 30) {
+                let room = self
+                    .payload_limit
+                    .checked_sub(need)
+                    .ok_or("cache block too large")?;
+                while self.bytes > room {
                     let oldest = self
                         .blocks
                         .iter()

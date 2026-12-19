@@ -9,6 +9,17 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+// Retained immutable host tiles only. This is neither GPU allocation
+// accounting nor a reason to bypass the process memory watchdog. Long
+// appends carry expanded K/V state alongside the layer's working set.
+fn cache_payload_bytes(long: bool) -> usize {
+    if long {
+        8usize << 30
+    } else {
+        32usize << 30
+    }
+}
+
 type R<T> = Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -332,7 +343,7 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
         // must be refused before the provider can read anything else.
         ffi::verify_abi()?;
         let mut device = provider::Metal::open_prompt(source, snapshot, &witness, tokens.len())?;
-        device.rows = Some(provider::RowCache::default());
+        device.rows = Some(provider::RowCache::new(cache_payload_bytes(long)));
         let mut sinks: Vec<_> = tokens
             .iter()
             .map(|_| Sink {
@@ -381,7 +392,7 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
             .map_err(err)?,
         )?;
     }
-    let mut cache = sequence.then(provider::RowCache::default);
+    let mut cache = sequence.then(|| provider::RowCache::new(cache_payload_bytes(long)));
     let prompt_length = tokens.len();
     let mut position = 0;
     let mut timings = Vec::new();
@@ -564,6 +575,11 @@ pub fn run() -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_context_reduces_only_retained_host_tiles() {
+        assert_eq!(cache_payload_bytes(true), 8_589_934_592);
+        assert_eq!(cache_payload_bytes(false), 34_359_738_368);
+    }
     #[test]
     fn context_schedule_includes_every_head_and_eight_single_steps() {
         let mut start = 0;
