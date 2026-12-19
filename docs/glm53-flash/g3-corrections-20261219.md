@@ -1,6 +1,6 @@
 # G3 on the M1 Ultra · 19 December 2026
 
-**WEAK PASS on measured D-C gates, pending N8 review.** Packed classified 62/384 positions (16.15%) as near-ties at the pre-existing T=10. This exceeds 10%. Rust chose the first token 376 times and the permitted second token eight times. Only three of six free continuations matched throughout. This is an in-sample comparison. It establishes neither mathematical equivalence nor a separate qualification or production deployment.
+**WEAK PASS on measured D-C gates, independently accepted in this scope.** Packed classified 62/384 positions (16.15%) as near-ties at the pre-existing T=10. This exceeds 10%. Rust chose the first token 376 times and the permitted second token eight times. Only three of six free continuations matched throughout. This is an in-sample comparison. It establishes neither mathematical equivalence nor a separate qualification or production deployment.
 
 | Required result, one default executable H | Observed | Exact routing ties |
 |---|---|---:|
@@ -26,7 +26,7 @@
 
 Against the [previous default](g3-default-gates-20261218.md), mean logit error fell from .13698 to .13258. Mean absolute lead error fell from 2.411 to 2.307 BF16 steps, maximum 18 to 15, and errors ≥10 from eight to five. Expert-set differences fell from 4,970 to 4,956 of 16,128 layer-positions. At least one layer differed on every teacher row. **Runner-up uses rose from six to eight**, with M accounting for four instead of one. Technical first diverged at 24 instead of 12, M at 32 instead of 1. Exact free agreement stayed 3/6. G1's cutoff tie at cold input 59190, position zero, layer 30 kept provider choice 89 over 166. Every event records the full tied group, selected members and ordered provider IDs.
 
-## Why the dense warm append mattered
+## What the dense warm append isolated
 
 The earlier CLEAR miss at 2,047 precedes sparse selection. On the 94-row append after 1,953, the original carry convolution matched while the incoming recurrent state already differed by up to 4.32e−6. Layer-0 embeddings, collapsed inputs, attention normalization, mixed projection, forget and beta agreed. The first local normalized Q and K differences were at zero-based positions 1,974 and 1,992. One post-activation convolution lane differed at 2,018. Starting with packed carry and update operands, retaining the Rust decay computation, reduced unequal readouts from 1,117 to 53 and peak state error from 3.36e−6 to 4.47e−8. Residuals remain.
 
@@ -83,4 +83,37 @@ Tile reads occupied 150.278 s inside 157.466 s of block acquisition. Assembly to
 - H `2341849655607a8ac9b1b440dff0557a3b7bc424387b3cd2bc733c4a3208522f`, [source 51b0edab](https://github.com/MahdiHedhli/PulsarMLX/commit/51b0edab7846f5e4ebe2be3724693fe41d2721fd), tree `c9de986e9f1da0a96ea563b840c36eab638da3a3`, source manifest SHA-256 `78dc4a5c39d382210d974c50fca87d950b8b0e1274720928449eafbc5405751c`. Native pulsar-glm, glm-native, pulsar_native_mlx, no diagnostic cfg, Rust 1.95.0 optimized fat LTO. Studio 30/30 synthetic tests. Same [runtime digests and mixed 4/8 checkpoint](g3-default-recurrence.md). [Exact-source CI](https://github.com/MahdiHedhli/PulsarMLX/actions/runs/50451716134). The separate [serve repair](https://github.com/MahdiHedhli/PulsarMLX/pull/8) was merged independently and makes no inference claim.
 - C14's cutover stopped at 4,301,455,360 bytes compressor growth. H reduces the long-context host tile payload limit from 32 to 8 GiB. Short runs retain 32 GiB. H's full context took 9,979.209 s, pressure 1 with no swap or compressor growth. All 19 H runs exited zero, reaped with empty groups and removed their scratch. Across H, the maximum swap and compressor increases were 5,963,776 and 2,314,797,056 bytes. After ten seconds the Code and Reason teacher runs and the context run showed host footprint increases of 1,702,182,912, 2,229,403,648 and 1,404,977,152 bytes. These leak findings do not identify an owner. The earlier findings, including C11 G1 (+1,176,272,896) and C14 focused M (+1,838,268,416), remain recorded.
 - Private Studio evidence under volume-relative `PulsarMLX-G3-20261217/` includes `c11-warm-split-01.json`, `c11-l2-split.json`, `c13-rms-split-01`, `c14-m63`, and `c14m-{build-01,g1,teacher-*,greedy-*,case-*,context,reset,S-*}`. Long score SHA-256 `54d654ff3bcc12126ae6690c8f146983e87cdd208fe47ae259b16d5c8d94826f`. Timing and cleanup digest `c1c156a7d736a2bcc816c13e01cfa00f059d11d8d82263b374b282314008ca7e`. Packed reuse manifest `23e631c5b8203714ca2fb4455902ead4628323cb644a0cfc6f3e33a4f8b907dd`. Original full arrays remain private on Studio.
-- Next investigate [cache misses](../roadmap/OPTIMIZATION_ROADMAP.md#opt-02-avoid-reading-bytes-before-trying-to-move-them-faster) under fixed bytes and token identity. No deployment, throughput target, long-context generalization or main merge follows from this comparison.
+
+## Independent disposition and owner checks
+
+**ACCEPT as a weak pass only.** On 19 December the independent first-party Claude Fable 5.2 review (medium effort) examined [report 84d18e1b](https://github.com/MahdiHedhli/PulsarMLX/commit/84d18e1bed92a3b3c1b8a020f92daa8fdab52b98) and implementation 51b0edab. The reviewer received source, scorer, run summaries, original decisive score bytes and IDs from every scored position, exact router tie events, and the matched-input analysis. It checked all eight teacher exceptions, all three free first differences, the long decisions and timing arithmetic. The reviewer recounted near-ties fully on Code and M and sampled the other four prompts. It did not independently inspect the full arrays, executable, monitor streams, reset files, CI or every aggregation. This was a tool-free packet review. The raw data, request, original response and correction checks are retained privately. Response SHA-256 `e541c1441b07a11b7ab31b2edc0390136a0f09fb9b2c86828171447b8b01150b`.
+
+### Additional checks after review
+
+The owner rechecked all 384 teacher rows against both versions' full logits. The reviewer identified four exact **logit** ties at the maximum in H. They differ from the expert cutoff ties counted above. The lowest ID won in each case.
+
+| Prompt, generated position (one-based) | Consumed index | H tied token IDs | Packed lead | H outcome |
+|---|---:|---|---:|---|
+| Technical 29 | 186 | 320, 504 | 1 | first |
+| M32 | 179 | 11, 1959 | 3 | second, first free divergence |
+| M41 | 188 | 6500, 20536 | 6 | first |
+| M47 | 194 | 4237, 77186 | 2 | second |
+
+Thus two of M's four runner-up uses reflect an index tie-break. Packed itself tied at Sustained 38 and 39 and M33. M63 was clear by exactly the threshold. H led by just three steps. The selection of corrections used these scored histories, so this comparison cannot estimate held-out reliability. All free runs reached the length limit. Their clean exits do not exercise early EOS.
+
+The case summaries add descriptive fields after `score_g2.compare` returns. The original scorer supplies A/B/C. The extra fields do not affect the grade. The independent reviewer did not receive the aggregation script. The owner reproduced its numbers after review by validating the hashes and dimensions and recomputing both top-two lists from the full arrays. For each prompt, with the same 64 row histories, the calculation was equivalent to the following NumPy operations.
+
+```python
+# packed is BF16 decoded into float32. old and H contain float32 BF16 values.
+exact = sum(int(np.argmax(x) == np.argmax(y)) for x, y in zip(packed, H, strict=True))
+mae = [np.mean([np.abs(x - y).mean(dtype=np.float64)
+                for x, y in zip(packed, candidate, strict=True)]) for candidate in (old, H)]
+```
+
+The excerpt extractor also calls `score_g2.read_row`. It reads the original records independently of grade JSON but shares ranking code. The separate owner check above sorted the raw scores directly. There was no numerical rerun or change to a gate.
+
+The packed long reference was the existing streamed prefill capture `n5a-packed-context-02`. The original packed attempt hit the compressor guard. Only the 33 head's 136 files and routes and the 273 and 513 winners were compared in the overlap. The long results apply to the streamed reference. They do not establish equivalence to a full resident run.
+
+## Next decision
+
+Next investigate [cache misses](../roadmap/OPTIMIZATION_ROADMAP.md#opt-02-avoid-reading-bytes-before-trying-to-move-them-faster) under fixed bytes and token identity. No deployment, throughput target, long-context generalization or main merge follows from this comparison.
