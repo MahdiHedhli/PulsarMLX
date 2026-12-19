@@ -1,0 +1,330 @@
+{
+  "atol": 0.01,
+  "backends": {
+    "coreml_cpu": {
+      "failed_timed_calls": 30,
+      "first_prediction_ms": 7.654,
+      "first_vs_mlx_packed_gpu": {
+        "elements_outside_tolerance": 11508,
+        "max_abs_error": 0.14453125,
+        "mean_abs_error": 0.006430680397897959,
+        "passed": false
+      },
+      "first_vs_reference": {
+        "elements_outside_tolerance": 10528,
+        "max_abs_error": 0.13624858856201172,
+        "mean_abs_error": 0.0061911954544484615,
+        "passed": false
+      },
+      "load_ms": 58.708959,
+      "planned_placement": {
+        "evidence": "compiler plan",
+        "operations": [
+          {
+            "op": "ios16.conv",
+            "preferred": "MLCPUComputeDevice",
+            "supported": [
+              "MLCPUComputeDevice"
+            ]
+          }
+        ]
+      },
+      "warm_p50_ms": 2.261187,
+      "warm_p95_ms": 2.7386213499999994,
+      "warm_samples_ms": [
+        2.307917,
+        2.46875,
+        1.896084,
+        2.323583,
+        2.411084,
+        1.838125,
+        1.721459,
+        2.267541,
+        2.035792,
+        1.96925,
+        2.229875,
+        2.288542,
+        2.466292,
+        2.634167,
+        2.233375,
+        2.947042,
+        1.974959,
+        2.254833,
+        2.461167,
+        2.824084,
+        2.015208,
+        2.497,
+        2.184208,
+        1.742375,
+        2.081209,
+        2.336791,
+        1.813333,
+        2.519167,
+        2.485833,
+        1.808625
+      ]
+    },
+    "coreml_cpu_ne": {
+      "failed_timed_calls": 0,
+      "first_prediction_ms": 2.88275,
+      "first_vs_coreml_cpu": {
+        "elements_outside_tolerance": 10528,
+        "max_abs_error": 0.13671875,
+        "mean_abs_error": 0.006198948249220848,
+        "passed": false
+      },
+      "first_vs_mlx_packed_gpu": {
+        "elements_outside_tolerance": 1,
+        "max_abs_error": 0.03125,
+        "mean_abs_error": 0.0016735700191929936,
+        "passed": false
+      },
+      "first_vs_reference": {
+        "elements_outside_tolerance": 0,
+        "max_abs_error": 0.0036382675170898438,
+        "mean_abs_error": 0.0002714656002353877,
+        "passed": true
+      },
+      "load_ms": 423.7085,
+      "planned_placement": {
+        "evidence": "compiler plan",
+        "operations": [
+          {
+            "op": "ios16.conv",
+            "preferred": "MLNeuralEngineComputeDevice",
+            "supported": [
+              "MLCPUComputeDevice",
+              "MLNeuralEngineComputeDevice"
+            ]
+          }
+        ]
+      },
+      "warm_p50_ms": 2.41675,
+      "warm_p95_ms": 3.06031045,
+      "warm_samples_ms": [
+        2.191375,
+        2.187625,
+        2.235833,
+        2.463958,
+        2.440584,
+        2.321666,
+        2.272167,
+        2.60825,
+        2.12875,
+        2.428958,
+        2.596375,
+        2.650667,
+        2.467708,
+        2.57725,
+        2.32125,
+        2.874583,
+        2.36675,
+        2.347333,
+        2.217458,
+        2.346417,
+        3.010833,
+        3.243083,
+        2.619834,
+        2.823833,
+        2.273542,
+        3.100792,
+        2.420833,
+        2.273625,
+        2.399375,
+        2.412667
+      ]
+    },
+    "mlx_gpu": {
+      "failed_timed_calls": 0,
+      "first_prediction_ms": 2.2265,
+      "first_vs_coreml_cpu": {
+        "elements_outside_tolerance": 10505,
+        "max_abs_error": 0.13671875,
+        "mean_abs_error": 0.00618957681581378,
+        "passed": false
+      },
+      "first_vs_mlx_packed_gpu": {
+        "elements_outside_tolerance": 3,
+        "max_abs_error": 0.03125,
+        "mean_abs_error": 0.0016572271706536412,
+        "passed": false
+      },
+      "first_vs_reference": {
+        "elements_outside_tolerance": 0,
+        "max_abs_error": 0.0036382675170898438,
+        "mean_abs_error": 0.00013269796909298748,
+        "passed": true
+      },
+      "import_and_upload_weights_ms": 1.57575,
+      "warm_p50_ms": 1.707271,
+      "warm_p95_ms": 3.4067784999999935,
+      "warm_samples_ms": [
+        2.135041,
+        1.314583,
+        1.611958,
+        1.99875,
+        4.488209,
+        1.339625,
+        1.246292,
+        1.76075,
+        1.643334,
+        1.512583,
+        1.675042,
+        1.866125,
+        1.801125,
+        1.688875,
+        1.386791,
+        1.710292,
+        1.625166,
+        1.492792,
+        1.492083,
+        1.274625,
+        1.954625,
+        4.447291,
+        1.70425,
+        1.909792,
+        2.021917,
+        1.712208,
+        1.755541,
+        1.748458,
+        1.420125,
+        1.817625
+      ]
+    },
+    "mlx_packed_gpu": {
+      "activations": "BF16 using the same exact input values as the FP16 control",
+      "failed_timed_calls": 30,
+      "first_prediction_ms": 1.771917,
+      "first_vs_coreml_cpu": {
+        "elements_outside_tolerance": 11511,
+        "max_abs_error": 0.14453125,
+        "mean_abs_error": 0.006430680397897959,
+        "passed": false
+      },
+      "first_vs_reference": {
+        "elements_outside_tolerance": 2,
+        "max_abs_error": 0.03121471405029297,
+        "mean_abs_error": 0.0016623534029349685,
+        "passed": false
+      },
+      "setup_boundary": "prepared during fixture setup before model build",
+      "warm_p50_ms": 1.5465415,
+      "warm_p95_ms": 2.7535940499999993,
+      "warm_samples_ms": [
+        1.403959,
+        1.239583,
+        1.316709,
+        1.444542,
+        2.354834,
+        0.724708,
+        1.135375,
+        1.239042,
+        2.07325,
+        2.451834,
+        1.090667,
+        1.196875,
+        4.83725,
+        1.292541,
+        1.349542,
+        1.437958,
+        1.742667,
+        2.621709,
+        1.585917,
+        1.68675,
+        1.675417,
+        1.723541,
+        1.206083,
+        1.507166,
+        1.8345,
+        1.901083,
+        2.559291,
+        2.8615,
+        1.175291,
+        1.803542
+      ],
+      "weight_format": "original packed affine checkpoint with native BF16 scales and biases"
+    }
+  },
+  "build_save_ms": 121.010125,
+  "chip": "Apple M2 Max",
+  "compile_ms": 41.306333,
+  "coremltools": "9.0",
+  "fixture_or_weight_setup_ms": 201.31625,
+  "fp16_weight_bytes": 16777216,
+  "input_distribution": "seeded normal clipped to [-4,4], rounded to 1/32",
+  "input_sha256": "d0879efb8f5a250c939b8c931277ba59168fd2487b854e6624fa07bc5c652541",
+  "macos": "26.6.2",
+  "mlx": "0.32.5",
+  "numerics_passed": false,
+  "numpy": "1.26.4",
+  "output_channels": 2048,
+  "prediction_boundary": "host FP16 input to materialized host FP32 output, including dispatch and synchronization",
+  "python": "3.11.15",
+  "reference": "expanded FP16 weights and inputs with NumPy float32 accumulator",
+  "repeats": 30,
+  "rtol": 0.01,
+  "runtime_ane_execution": "unverified; preferred placement is a compiler estimate",
+  "seed": 42,
+  "shape_b_c_h_s": [
+    1,
+    4096,
+    1,
+    128
+  ],
+  "source": {
+    "bits": 8,
+    "config_sha256": "3ed164a8f60c96dc81d5742b952b7823335fa7656fe0bbcf69c7ea05a4179d1d",
+    "dense_fp16_bytes": 16777216,
+    "dense_fp16_sha256": "667afda26225d0c8475279ae0ba0e113b6391935b308532f86120a77cb4e587c",
+    "fp16_rounding_changed_weights": 3792398,
+    "fp16_rounding_max_abs": 0.00006103515625,
+    "fp16_rounding_rmse": 0.0000028297759279934117,
+    "group_size": 64,
+    "index_sha256": "5e0a3768db6fb795c4846bed713785a17d336f4cc4494b4f6b28f75082314383",
+    "module": "language_model.model.layers.3.mlp.shared_experts.gate_proj",
+    "numpy_mlx_f32_dequant_exact": true,
+    "packed_compute": "MLX GPU quantized_matmul, original U32/BF16 triplet, BF16 activations",
+    "shard_header_sha256": {
+      "model-00001.safetensors": "fec8d3ebc80d4ba528755765218e323b2f797c26701e2b1a08c430d74b231bf7"
+    },
+    "source_payload_bytes": 8912896,
+    "tensors": {
+      "biases": {
+        "bytes": 262144,
+        "dtype": "BF16",
+        "name": "language_model.model.layers.3.mlp.shared_experts.gate_proj.biases",
+        "sha256": "efe76a3a2c10e1f9ff3bf0367c8239d5aaf74a161b36901bf9905f7201bafd3d",
+        "shape": [
+          2048,
+          64
+        ],
+        "shard": "model-00001.safetensors"
+      },
+      "scales": {
+        "bytes": 262144,
+        "dtype": "BF16",
+        "name": "language_model.model.layers.3.mlp.shared_experts.gate_proj.scales",
+        "sha256": "841b05ef97ccadb6decf8c759c252fac5f2c7d5ce3cef58c12db2be67d995570",
+        "shape": [
+          2048,
+          64
+        ],
+        "shard": "model-00001.safetensors"
+      },
+      "weight": {
+        "bytes": 8388608,
+        "dtype": "U32",
+        "name": "language_model.model.layers.3.mlp.shared_experts.gate_proj.weight",
+        "sha256": "9a8f4b03c99411794c73d4a70c052611fdabb27ea71979e65356e4c1d256347d",
+        "shape": [
+          2048,
+          1024
+        ],
+        "shard": "model-00001.safetensors"
+      }
+    },
+    "weight_source": "flash-layer3-shared-gate-mlx-affine8-g64"
+  },
+  "warmups_after_first": 3,
+  "workload": "Flash layer 3 shared gate projection, seeded synthetic activation"
+}
