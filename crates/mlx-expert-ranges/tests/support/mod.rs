@@ -110,6 +110,55 @@ pub fn fixture(d: u64, h: u64, e: u64, mixed: bool, gap: u64, write_payload: boo
     .unwrap();
     Fixture { root, request }
 }
+/// Move a fixture under the text prefix that `FlashRows` requires.
+pub fn language_model(mut f: Fixture) -> Fixture {
+    f.root = f.root.canonicalize().unwrap();
+    let rename = |text: &str| text.replace("fixture.", "language_model.fixture.");
+    let shard = f.root.join("model.safetensors");
+    let old = fs::read(&shard).unwrap();
+    let n = u64::from_le_bytes(old[..8].try_into().unwrap()) as usize;
+    let header = rename(std::str::from_utf8(&old[8..8 + n]).unwrap());
+    let mut data = (header.len() as u64).to_le_bytes().to_vec();
+    data.extend(header.as_bytes());
+    data.extend(&old[8 + n..]);
+    fs::write(&shard, data).unwrap();
+    for name in ["config.json", "model.safetensors.index.json"] {
+        let path = f.root.join(name);
+        let text = rename(&fs::read_to_string(&path).unwrap());
+        fs::write(path, text).unwrap();
+    }
+    f
+}
+/// A mixed-width text fixture whose payload bytes depend on their position.
+pub fn positional(d: u64, h: u64, e: u64) -> Fixture {
+    let f = language_model(fixture(d, h, e, true, 0, false));
+    let shard = f.root.join("model.safetensors");
+    let mut data = fs::read(&shard).unwrap();
+    let start = 8 + u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
+    for (i, b) in data[start..].iter_mut().enumerate() {
+        *b = (i.wrapping_mul(0x9E37_79B1) >> 13) as u8;
+    }
+    fs::write(&shard, data).unwrap();
+    f
+}
+pub fn witness(root: &std::path::Path) -> Value {
+    let mut witness = json!({});
+    for name in [
+        "config.json",
+        "model.safetensors.index.json",
+        "model.safetensors",
+    ] {
+        let m = root.join(name).metadata().unwrap();
+        witness[name] = json!([
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime() * 1_000_000_000 + m.mtime_nsec(),
+            m.ctime() * 1_000_000_000 + m.ctime_nsec()
+        ]);
+    }
+    witness
+}
 fn marker(role: usize, expert: u64, component: usize) -> u8 {
     (1 + role * 40 + expert as usize * 7 + component) as u8
 }

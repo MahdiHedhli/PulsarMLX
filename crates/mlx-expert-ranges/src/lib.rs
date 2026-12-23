@@ -439,6 +439,7 @@ impl ExpertPlan<'_> {
 /// Bounded metadata-only comparison of two serial admission policies.
 pub mod admission_screen;
 
+pub mod block_plan;
 #[cfg(feature = "studio017")]
 pub mod flash_tiles;
 #[cfg(feature = "studio017")]

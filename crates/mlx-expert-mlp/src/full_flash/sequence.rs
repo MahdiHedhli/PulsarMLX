@@ -4,6 +4,7 @@ use crate::{ffi, provider};
 use mlx_native_affine::fixture::sha256_hex;
 use serde_json::{json, Value};
 use std::{
+    ffi::OsStr,
     fs,
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -18,6 +19,29 @@ fn cache_payload_bytes(long: bool) -> usize {
     } else {
         32usize << 30
     }
+}
+
+/// Split off the block transport. Its modes are otherwise the mode they name.
+fn split_transport(mode: &OsStr) -> (&OsStr, bool) {
+    match mode.to_str() {
+        Some("--timed-block") => ("--timed".as_ref(), true),
+        Some("--profile-block") => ("--profile".as_ref(), true),
+        Some("--greedy-block") => ("--greedy".as_ref(), true),
+        _ => (mode, false),
+    }
+}
+fn accepts(mode: &OsStr) -> bool {
+    let (mode, _) = split_transport(mode);
+    (cfg!(pulsar_diagnostic) && (mode == "--diagnostic" || mode == "--router-pair"))
+        || mode == "--decode"
+        || mode == "--regression"
+        || mode == "--teacher"
+        || mode == "--greedy"
+        || mode == "--timed"
+        || mode == "--profile"
+        || mode == "--cutover"
+        || mode == "--context"
+        || mode == "--reset-context"
 }
 
 type R<T> = Result<T, String>;
@@ -189,16 +213,22 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
     if args.len() != 5 {
         return Err("expected sequence input, witness, weights and fresh output".into());
     }
-    let isolate = args[0] == "--router-pair";
-    let sequence = args[0] != "--diagnostic";
-    let cold_set = args[0] == "--regression";
-    let reset = args[0] == "--reset-context";
-    let cutover = args[0] == "--cutover";
-    let long = reset || cutover || args[0] == "--context";
-    let profile = args[0] == "--profile";
-    let timed = args[0] == "--timed" || profile;
-    let greedy = args[0] == "--greedy" || timed;
-    let teacher = args[0] == "--teacher";
+    let (mode, block) = split_transport(&args[0]);
+    let transport = if block {
+        provider::Transport::Block
+    } else {
+        provider::Transport::Tiles
+    };
+    let isolate = mode == "--router-pair";
+    let sequence = mode != "--diagnostic";
+    let cold_set = mode == "--regression";
+    let reset = mode == "--reset-context";
+    let cutover = mode == "--cutover";
+    let long = reset || cutover || mode == "--context";
+    let profile = mode == "--profile";
+    let timed = mode == "--timed" || profile;
+    let greedy = mode == "--greedy" || timed;
+    let teacher = mode == "--teacher";
     let compact = long || cold_set || greedy || teacher;
     let mut limit = 0;
     let mut capture_state = false;
@@ -340,7 +370,10 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
         // must be refused before the provider can read anything else.
         ffi::verify_abi()?;
         let mut device = provider::Metal::open_prompt(source, snapshot, &witness, tokens.len())?;
-        device.rows = Some(provider::RowCache::new(cache_payload_bytes(long)));
+        device.rows = Some(provider::RowCache::new(
+            cache_payload_bytes(long),
+            transport,
+        ));
         let mut sinks: Vec<_> = tokens
             .iter()
             .map(|_| Sink {
@@ -389,7 +422,7 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
             .map_err(err)?,
         )?;
     }
-    let mut cache = sequence.then(|| provider::RowCache::new(cache_payload_bytes(long)));
+    let mut cache = sequence.then(|| provider::RowCache::new(cache_payload_bytes(long), transport));
     let prompt_length = tokens.len();
     let mut position = 0;
     let mut timings = Vec::new();
@@ -497,10 +530,12 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
                 Err(_) => (Value::Null, Value::Null),
             };
             let ties: Vec<_> = sinks.iter().flat_map(|s| s.ties.iter()).collect();
+            let routes: Vec<_> = sinks.iter().map(|s| &s.routes).collect();
             timings.push(json!({"start":position,"count":count,"winners":ids,"input":chunk,
                 "complete_to_complete_ns":completed-previous,"completed_ns":completed,
                 "wall_ns":wall_ns,"compute_window_ns":elapsed,"close_ns":close_ns,"stages":stages,
-                "prompt_id":prompt_id,"exact_tie_count":ties.len(),"exact_ties":ties,"close":receipt}));
+                "prompt_id":prompt_id,"exact_tie_count":ties.len(),"exact_ties":ties,"close":receipt,
+                "transport":transport.name(),"routes":routes}));
             // Nothing else holds a timed run's ties, so a failed run keeps them.
             if let Err(e) = &finished {
                 let kept = serde_json::to_vec(&timings)
@@ -565,18 +600,7 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
 #[cfg(pulsar_native_mlx)]
 pub fn run() -> R<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.first().is_some_and(|x| {
-        (cfg!(pulsar_diagnostic) && (x == "--diagnostic" || x == "--router-pair"))
-            || x == "--decode"
-            || x == "--regression"
-            || x == "--teacher"
-            || x == "--greedy"
-            || x == "--timed"
-            || x == "--profile"
-            || x == "--cutover"
-            || x == "--context"
-            || x == "--reset-context"
-    }) {
+    if args.first().is_some_and(|mode| accepts(mode)) {
         return execute(&args);
     }
     Err("expected a sequence, context or timing mode".into())
@@ -589,6 +613,43 @@ mod tests {
     fn long_context_reduces_only_retained_host_tiles() {
         assert_eq!(cache_payload_bytes(true), 8_589_934_592);
         assert_eq!(cache_payload_bytes(false), 34_359_738_368);
+    }
+    #[test]
+    fn only_the_new_modes_select_the_block_transport() {
+        for (mode, base) in [
+            ("--timed-block", "--timed"),
+            ("--profile-block", "--profile"),
+            ("--greedy-block", "--greedy"),
+        ] {
+            assert!(accepts(mode.as_ref()));
+            assert_eq!(split_transport(mode.as_ref()), (base.as_ref(), true));
+        }
+        for mode in [
+            "--decode",
+            "--regression",
+            "--teacher",
+            "--greedy",
+            "--timed",
+            "--profile",
+            "--cutover",
+            "--context",
+            "--reset-context",
+        ] {
+            assert!(accepts(mode.as_ref()));
+            assert_eq!(split_transport(mode.as_ref()), (mode.as_ref(), false));
+        }
+        for mode in [
+            "",
+            "--block",
+            "--timed-blocks",
+            "--decode-block",
+            "--teacher-block",
+            "--context-block",
+            "--regression-block",
+            "--timed-block-block",
+        ] {
+            assert!(!accepts(mode.as_ref()));
+        }
     }
     #[test]
     fn context_schedule_includes_every_head_and_eight_single_steps() {

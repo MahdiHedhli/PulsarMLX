@@ -66,10 +66,25 @@ fn decode(dtype: &str, bytes: &[u8]) -> R<Vec<f32>> {
     }
     Ok(v)
 }
+/// How a missed block is read. Both give the same bytes; only the reads differ.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Transport {
+    Tiles,
+    Block,
+}
+impl Transport {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tiles => "tiles",
+            Self::Block => "block",
+        }
+    }
+}
 // A sequence owns this cache from its first token through final closeout.
 // Keys never cross a model or process. Retain original per-descriptor reads.
 pub struct RowCache {
     payload_limit: usize,
+    transport: Transport,
     blocks: std::collections::HashMap<(String, Option<usize>, usize), (u64, [Vec<u8>; 3])>,
     bytes: usize,
     clock: u64,
@@ -77,9 +92,10 @@ pub struct RowCache {
     counters: [u64; 14],
 }
 impl RowCache {
-    pub fn new(payload_limit: usize) -> Self {
+    pub fn new(payload_limit: usize, transport: Transport) -> Self {
         Self {
             payload_limit,
+            transport,
             blocks: Default::default(),
             bytes: 0,
             clock: 0,
@@ -96,8 +112,9 @@ impl RowCache {
             self.counters[i] += t.elapsed().as_nanos() as u64;
         }
     }
-    // Read and copy are subsets of block acquisition. Projection timings
-    // include host conversion and synchronization, not just device work.
+    // Read and copy are subsets of block acquisition. The block transport has
+    // no copy: tile_read holds its whole read. Projection timings include host
+    // conversion and synchronization, not just device work.
     pub fn take_profile(&mut self) -> Option<serde_json::Value> {
         if !self.profile {
             return None;
@@ -107,7 +124,8 @@ impl RowCache {
             serde_json::json!({"block_ns":t[0],"expert_ns":t[1],"head_ns":t[2],"dense_ns":t[3],
             "tile_read_ns":t[4],"assemble_ns":t[5],"partition_ns":t[6],"router_aux_ns":t[7],
             "miss_bytes":t[8],"blocks":t[9],"misses":t[10],"affine4_setup_ns":t[11],
-            "affine4_apply_wait_ns":t[12],"import8_ns":t[13],"cache_bytes":self.bytes}),
+            "affine4_apply_wait_ns":t[12],"import8_ns":t[13],"cache_bytes":self.bytes,
+            "transport":self.transport.name()}),
         )
     }
 
@@ -154,23 +172,34 @@ impl RowCache {
                     let (_, evicted) = self.blocks.remove(&oldest).unwrap();
                     self.bytes -= evicted.iter().map(Vec::len).sum::<usize>();
                 }
-                let mut blocks = [
-                    Vec::with_capacity(weight_len),
-                    Vec::with_capacity(coeff_len),
-                    Vec::with_capacity(coeff_len),
-                ];
-                for off in (0..n).step_by(MAX_ROWS) {
-                    let start = self.start();
-                    let tile = source
-                        .tile(m, row + off, (n - off).min(MAX_ROWS))
-                        .map_err(err)?;
-                    self.add(4, start);
-                    let stamp = self.start();
-                    for (dst, src) in blocks.iter_mut().zip(tile) {
-                        dst.extend_from_slice(&src);
+                let blocks = match self.transport {
+                    Transport::Tiles => {
+                        let mut blocks = [
+                            Vec::with_capacity(weight_len),
+                            Vec::with_capacity(coeff_len),
+                            Vec::with_capacity(coeff_len),
+                        ];
+                        for off in (0..n).step_by(MAX_ROWS) {
+                            let start = self.start();
+                            let tile = source
+                                .tile(m, row + off, (n - off).min(MAX_ROWS))
+                                .map_err(err)?;
+                            self.add(4, start);
+                            let stamp = self.start();
+                            for (dst, src) in blocks.iter_mut().zip(tile) {
+                                dst.extend_from_slice(&src);
+                            }
+                            self.add(5, stamp);
+                        }
+                        blocks
                     }
-                    self.add(5, stamp);
-                }
+                    Transport::Block => {
+                        let start = self.start();
+                        let blocks = source.block(m, row, n).map_err(err)?;
+                        self.add(4, start);
+                        blocks
+                    }
+                };
                 if blocks.iter().map(Vec::len).sum::<usize>() != need {
                     return Err("block geometry".into());
                 }
