@@ -180,6 +180,10 @@ assembles owned tiles and waits for projection output. TensorFold's shared
 events and direct slot fills address distinct costs. Test them separately
 only after isolating miss costs. No runtime optimization was applied here.
 
+The [read-cost design](../glm53-flash/cache-read-design-20261223.md) of 23 December
+takes the cost of each miss first, and prices eviction policies offline before any
+policy is built.
+
 ### OPT-03: double buffering is an experiment, not an automatic speedup
 
 Use a deterministic shard/tensor/plane offset index, checked positional reads,
