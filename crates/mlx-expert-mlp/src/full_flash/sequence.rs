@@ -139,11 +139,6 @@ impl graph::Witness for Sink {
                 "tied_ids":tied,"selected_tied":chosen,"provider_ids":ids}),
             );
         }
-        // Legacy sequence diagnostics also expose the exact-zero file.
-        #[cfg(pulsar_diagnostic)]
-        if self.compact && gap == 0. {
-            self.floats(&format!("{l:02}.route.gap.f32"), &[gap])?;
-        }
         if !self.compact {
             let words: Vec<_> = ids.iter().flat_map(|k| (*k as u32).to_le_bytes()).collect();
             self.file(&format!("{l:02}.route.ids.u32"), &words)?;
@@ -219,7 +214,9 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
         limit = serde_json::from_value(plan["count"].clone()).map_err(err)?;
         capture_state = plan["state"].as_bool().ok_or("state")?;
         let mut prompt: Vec<usize> = serde_json::from_value(plan["prompt"].clone()).map_err(err)?;
-        if prompt.is_empty() || !matches!(limit, 32 | 64) || prompt.len() + limit > 2048 {
+        // The serving prefill reads all but the last prompt token in one
+        // batch, and the provider admits at most 255 rows.
+        if prompt.is_empty() || prompt.len() > 256 || !matches!(limit, 32 | 64) {
             return Err("invalid prompt or limit".into());
         }
         // Only the original prompt contributes to the serving prefill.
@@ -495,12 +492,25 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
         let wall_ns = wall_start.elapsed().as_nanos() as u64;
         let completed = epoch.elapsed().as_nanos() as u64;
         if timed {
-            let (ids, receipt) = finished.as_ref().map_err(|e| e.clone())?;
+            let (ids, receipt) = match &finished {
+                Ok((ids, receipt)) => (json!(ids), receipt.clone()),
+                Err(_) => (Value::Null, Value::Null),
+            };
             let ties: Vec<_> = sinks.iter().flat_map(|s| s.ties.iter()).collect();
             timings.push(json!({"start":position,"count":count,"winners":ids,"input":chunk,
                 "complete_to_complete_ns":completed-previous,"completed_ns":completed,
                 "wall_ns":wall_ns,"compute_window_ns":elapsed,"close_ns":close_ns,"stages":stages,
                 "prompt_id":prompt_id,"exact_tie_count":ties.len(),"exact_ties":ties,"close":receipt}));
+            // Nothing else holds a timed run's ties, so a failed run keeps them.
+            if let Err(e) = &finished {
+                let kept = serde_json::to_vec(&timings)
+                    .map_err(err)
+                    .and_then(|b| sinks[0].file("timing.json", &b));
+                return Err(match kept {
+                    Ok(()) => e.clone(),
+                    Err(lost) => format!("{e} | timing record: {lost}"),
+                });
+            }
         }
         previous = completed;
         for (j, sink) in sinks.iter_mut().enumerate().filter(|_| !timed) {
