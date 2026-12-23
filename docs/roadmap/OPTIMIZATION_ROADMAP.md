@@ -153,7 +153,7 @@ allowance for double buffering, nor a budget transferable to the 64 GB host.
 
 #### G3 measurement on 19 December 2026
 
-The seven-trace OPT-02 replay (private research commit `18980a8a`, not on GitHub) recovered historical
+The seven-trace OPT-02 replay (research commit `18980a8a`, which is not in this repository) recovered historical
 macro means of 75.918 and 63.700 decode misses/token at 100 and 117 slots/layer.
 Across 1,273 decode steps, fixed and shared 4,914-slot LFU-decay had 64.24 and
 61.80 misses/token. Fixed and shared hindsight reached 32.04 and 26.59.

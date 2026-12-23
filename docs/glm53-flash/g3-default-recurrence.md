@@ -4,7 +4,7 @@
 
 ## Native integration
 
-Mahdi merged the native chain in #9 (`8735b8d1`, both parents retained) then the independent serve changes in #8 (`085005ad`). The [combined main checks](https://github.com/MahdiHedhli/PulsarMLX/actions/runs/50213017654) passed. This work descends from that second merge. `pulsar-glm` uses `glm-native` and the Apple native MLX backend without `pulsar_diagnostic`. The historical cold entry retains its separate admission, membership refusal and witness inventory.
+Mahdi merged the native chain in #9 (`8735b8d1`, both parents retained) then the independent serve changes in #8 (`085005ad`). The [combined main checks](https://github.com/MahdiHedhli/PulsarMLX/actions/runs/50213017654) passed. This work descends from that second merge. `pulsar-glm` uses `glm-native` and the Apple native MLX backend without `pulsar_diagnostic`. The historical cold entry retains its separate admission, membership refusal and witness inventory. It shares the later normalization changes in the [corrections report](g3-corrections-20261219.md).
 
 The Studio smoke build used source `d043968102890d14f6c7b631b6735ac0928ba397` (tree `c6f5a6464a3fe67cc5ceffec688b4057c78c3f6b`), Rust 1.95.0 (59807616e), edition 2021, opt-level 3, fat LTO, clang 21.0.0, arm64. The first test link sent LLVM 22 bitcode to Apple LLVM 21 and failed. Rust LTO linked both test and executable on attempt 2. Static signature check passed. Retained dependencies matched the original F020 runtime. SHA-256 identities follow.
 
