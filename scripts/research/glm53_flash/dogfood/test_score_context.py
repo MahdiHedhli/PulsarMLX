@@ -152,6 +152,39 @@ class ContextTest(unittest.TestCase):
         self.assertFalse(report["summary"]["A"])
         self.assertEqual(report["summary"]["bad_ends"], [5])
 
+    def test_second_place_passes_only_below_the_frozen_threshold(self):
+        # Leads in BF16 steps at one. A third token never passes, even on a tie.
+        for lead, chosen, accepted in ((9, 1, True), (10, 1, False), (10, 2, True), (0, 7, False)):
+            with self.subTest(lead=lead, chosen=chosen):
+                row = json.loads((self.packed / "p0004" / "index.json").read_bytes())
+                logits = np.zeros(16, "<f4")
+                logits[2], logits[1] = 1 + lead / 128, 1
+                row["winner"] = int(logits.argmax())
+                self.write_row(self.packed / "p0004", row, 5, logits, packed=True)
+                row = json.loads((self.rust / "p0004" / "index.json").read_bytes())
+                logits = np.zeros(16, "<f4")
+                logits[chosen] = 1
+                self.write_row(self.rust / "p0004", row, 5, logits)
+                result = score.compare(self.packed, self.rust)["rows"][1]
+                self.assertEqual(result["packed_lead"], lead)
+                self.assertEqual(result["accepted"], accepted)
+
+    def test_refuses_incomplete_or_foreign_rust_rows(self):
+        path = self.rust / "p0001" / "index.json"
+        original = json.loads(path.read_bytes())
+        for wrong in (
+            dict(mode="diagnostic"), dict(complete=False), dict(shutdown_ok=False),
+            dict(prompt_id="0" * 64), dict(position=2),
+        ):
+            with self.subTest(wrong=wrong):
+                put_json(path, {**original, **wrong})
+                with self.assertRaisesRegex(ValueError, "Rust identity"):
+                    score.compare(self.packed, self.rust)
+        put_json(path, original)
+        (self.rust / "p0008").mkdir()
+        with self.assertRaisesRegex(ValueError, "missing or unexpected"):
+            score.compare(self.packed, self.rust)
+
 
 if __name__ == "__main__":
     unittest.main()
