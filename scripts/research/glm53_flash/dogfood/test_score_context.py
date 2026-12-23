@@ -165,7 +165,9 @@ class ContextTest(unittest.TestCase):
                 logits = np.zeros(16, "<f4")
                 logits[chosen] = 1
                 self.write_row(self.rust / "p0004", row, 5, logits)
-                result = score.compare(self.packed, self.rust)["rows"][1]
+                report = score.compare(self.packed, self.rust)
+                result = report["rows"][1]
+                self.assertEqual(report["summary"]["near"], 1 + (lead < 10))
                 self.assertEqual(result["packed_lead"], lead)
                 self.assertEqual(result["accepted"], accepted)
 
