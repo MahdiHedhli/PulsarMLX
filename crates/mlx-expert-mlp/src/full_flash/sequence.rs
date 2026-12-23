@@ -184,6 +184,18 @@ fn context(plan: &Value, reset: bool, probe: bool) -> R<Vec<usize>> {
     Ok(prompt)
 }
 
+/// Nothing else holds a timed run's ties, so a failed run keeps its record.
+#[cfg(any(test, pulsar_native_mlx))]
+fn keep_timings(sink: &mut Sink, timings: &[Value], failure: String) -> String {
+    let kept = serde_json::to_vec(timings)
+        .map_err(err)
+        .and_then(|b| sink.file("timing.json", &b));
+    match kept {
+        Ok(()) => failure,
+        Err(lost) => format!("{failure} | timing record: {lost}"),
+    }
+}
+
 #[cfg(pulsar_native_mlx)]
 fn execute(args: &[std::ffi::OsString]) -> R<()> {
     if args.len() != 5 {
@@ -443,12 +455,18 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
                 bytes: 0,
             });
         }
-        ffi::verify_abi()?;
+        let abi = ffi::verify_abi();
         let wall_start = std::time::Instant::now();
-        let mut device = if count > 1 {
-            provider::Metal::open_prompt(source, snapshot, &witness, chunk.len())?
-        } else {
-            provider::Metal::open(source, snapshot, &witness)?
+        let opened = abi.and_then(|_| {
+            if count > 1 {
+                provider::Metal::open_prompt(source, snapshot, &witness, chunk.len())
+            } else {
+                provider::Metal::open(source, snapshot, &witness)
+            }
+        });
+        let mut device = match opened {
+            Err(e) if timed => return Err(keep_timings(&mut sinks[0], &timings, e)),
+            opened => opened?,
         };
         let start = std::time::Instant::now();
         device.rows = cache.take();
@@ -501,15 +519,8 @@ fn execute(args: &[std::ffi::OsString]) -> R<()> {
                 "complete_to_complete_ns":completed-previous,"completed_ns":completed,
                 "wall_ns":wall_ns,"compute_window_ns":elapsed,"close_ns":close_ns,"stages":stages,
                 "prompt_id":prompt_id,"exact_tie_count":ties.len(),"exact_ties":ties,"close":receipt}));
-            // Nothing else holds a timed run's ties, so a failed run keeps them.
             if let Err(e) = &finished {
-                let kept = serde_json::to_vec(&timings)
-                    .map_err(err)
-                    .and_then(|b| sinks[0].file("timing.json", &b));
-                return Err(match kept {
-                    Ok(()) => e.clone(),
-                    Err(lost) => format!("{e} | timing record: {lost}"),
-                });
+                return Err(keep_timings(&mut sinks[0], &timings, e.clone()));
             }
         }
         previous = completed;
@@ -589,6 +600,24 @@ mod tests {
     fn long_context_reduces_only_retained_host_tiles() {
         assert_eq!(cache_payload_bytes(true), 8_589_934_592);
         assert_eq!(cache_payload_bytes(false), 34_359_738_368);
+    }
+    #[test]
+    fn a_failed_timing_run_keeps_its_record_and_first_error() {
+        let out = std::env::temp_dir().join(format!("pulsar-glm-timing-{}", std::process::id()));
+        fs::create_dir(&out).unwrap();
+        let mut sink = Sink {
+            out: out.clone(),
+            ..Default::default()
+        };
+        let record = [json!({"exact_ties":[{"layer":30,"position":5}]})];
+        let first = keep_timings(&mut sink, &record, "device".into());
+        let second = keep_timings(&mut sink, &[], "device".into());
+        let kept: Value =
+            serde_json::from_slice(&fs::read(out.join("timing.json")).unwrap()).unwrap();
+        fs::remove_dir_all(&out).unwrap();
+        assert_eq!(first, "device");
+        assert_eq!(second, "device | timing record: duplicate/oversized output");
+        assert_eq!(kept, json!(record));
     }
     #[test]
     fn context_schedule_includes_every_head_and_eight_single_steps() {
