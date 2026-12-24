@@ -513,8 +513,7 @@ jobs:
       - name: Test GLM long-context scorer (synthetic captures)
         run: |
           test -z "$PULSARMLX_MODEL_GGUF"
-          .venv/bin/python scripts/ci/run_research_tests.py \
-            -s scripts/research/glm53_flash/dogfood -p 'test_score_context.py' -v
+          .venv/bin/python scripts/ci/run_research_tests.py -s scripts/research/glm53_flash/dogfood -p 'test_score_context.py' -v
       - name: Build exact native F017 producer targets
         run: cargo build -p f017-native --release --all-targets
       - name: Test exact native F017 producer targets
