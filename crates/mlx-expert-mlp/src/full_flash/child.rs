@@ -24,12 +24,6 @@ fn read_json(p: &Path, limit: u64) -> R<Value> {
     serde_json::from_slice(&fs::read(p).map_err(err)?).map_err(err)
 }
 struct Sink {
-    #[cfg(pulsar_diagnostic)]
-    compact: bool,
-    #[cfg(pulsar_diagnostic)]
-    capture_state: bool,
-    #[cfg(pulsar_diagnostic)]
-    trace_kda0: bool,
     out: PathBuf,
     files: serde_json::Map<String, Value>,
     routes: Vec<Value>,
@@ -70,50 +64,23 @@ impl Sink {
 }
 impl graph::Witness for Sink {
     fn vector(&mut self, l: usize, n: &str, x: &[f32]) -> R<()> {
-        #[cfg(pulsar_diagnostic)]
-        if self.compact
-            && !(self.trace_kda0 && l == 0 && n.starts_with("kda."))
-            && !(self.capture_state
-                && matches!(
-                    n,
-                    "kda.conv_state"
-                        | "kda.recurrent_state"
-                        | "mla.latent"
-                        | "mla.indexer"
-                        | "state.offset"
-                ))
-        {
+        // Pre-router values belong to sequence probes only. Keep the cold
+        // qualification child's original witness inventory unchanged.
+        if n == "moe.input" {
             return Ok(());
         }
         self.floats(&format!("{l:02}.{n}.f32"), x)
     }
-    fn route(&mut self, l: usize, ids: &[usize], w: &[f32], gap: f32) -> R<()> {
+    fn route(&mut self, l: usize, ids: &[usize], w: &[f32], gap: f32, _: &[f32]) -> R<()> {
         if l != self.routes.len() + 3
             || ids.len() != 8
             || w.len() != 8
             || !gap.is_finite()
             || gap < 0.
-            || (gap == 0. && !cfg!(pulsar_diagnostic))
+            || gap == 0.
         {
             return Err("ambiguous or missing route".into());
         }
-        #[cfg(pulsar_diagnostic)]
-        {
-            if self.compact {
-                if gap == 0. {
-                    self.floats(&format!("{l:02}.route.gap.f32"), &[gap])?;
-                }
-                self.routes.push(json!(ids));
-                return Ok(());
-            }
-            let words: Vec<_> = ids.iter().flat_map(|k| (*k as u32).to_le_bytes()).collect();
-            self.file(&format!("{l:02}.route.ids.u32"), &words)?;
-            self.floats(&format!("{l:02}.route.weights.f32"), w)?;
-            self.floats(&format!("{l:02}.route.gap.f32"), &[gap])?;
-            self.routes.push(json!(l));
-            return Ok(());
-        }
-        #[cfg(not(pulsar_diagnostic))]
         self.routes
             .push(json!({"layer":l,"ids":ids,"weights":w,"cutoff_gap":gap}));
         Ok(())
@@ -150,260 +117,6 @@ fn observe_images(policy: &Value, operation: &str, phase: &str) -> R<Value> {
     Ok(census)
 }
 
-/// Diagnostic build only. Use the same engine and witness file writer without
-/// entering a historical qualification or consuming a historical admission.
-#[cfg(pulsar_diagnostic)]
-fn diagnostic(args: &[std::ffi::OsString]) -> R<()> {
-    if args.len() != 5 {
-        return Err("expected diagnostic input, witness, weights and fresh output".into());
-    }
-    let isolate = args[0] == "--router-pair";
-    let sequence = args[0] != "--diagnostic";
-    let cold_set = args[0] == "--regression";
-    let greedy = args[0] == "--greedy";
-    let teacher = args[0] == "--teacher";
-    let compact = cold_set || greedy || teacher;
-    let mut limit = 0;
-    let mut capture_state = false;
-    let mut prefill = 0;
-    let mut probe = false;
-    let mut tokens: Vec<usize> = if isolate {
-        Vec::new()
-    } else if greedy || teacher {
-        let plan = read_json(Path::new(&args[1]), 64 << 10)?;
-        limit = serde_json::from_value(plan["count"].clone()).map_err(err)?;
-        capture_state = plan["state"].as_bool().ok_or("state")?;
-        let mut prompt: Vec<usize> = serde_json::from_value(plan["prompt"].clone()).map_err(err)?;
-        if prompt.is_empty() || !matches!(limit, 32 | 64) || prompt.len() + limit > 2048 {
-            return Err("invalid prompt or limit".into());
-        }
-        // Only the original prompt contributes to the serving prefill.
-        // Forced answers are ordinary one-position decode inputs.
-        prefill = prompt.len() - 1;
-        if teacher {
-            let forced: Vec<usize> = serde_json::from_value(plan["forced"].clone()).map_err(err)?;
-            if forced.len() >= limit || forced.iter().any(|x| matches!(x, 154820 | 154827 | 154829))
-            {
-                return Err("invalid teacher prefix".into());
-            }
-            probe = plan["m63"].as_bool().unwrap_or(false);
-            if probe && (prompt.len() != 149 || forced.len() != 62 || limit != 64 || capture_state)
-            {
-                return Err("M63 needs the original M prompt and 62 forced tokens".into());
-            }
-            prompt.extend(forced);
-        } else if plan.get("forced").is_some() {
-            return Err("unexpected teacher tokens".into());
-        }
-        prompt
-    } else if sequence {
-        serde_json::from_value(read_json(Path::new(&args[1]), 64 << 10)?).map_err(err)?
-    } else {
-        vec![args[1]
-            .to_str()
-            .ok_or("input")?
-            .parse::<usize>()
-            .map_err(err)?]
-    };
-    if (!isolate && tokens.is_empty()) || tokens.len() > 2048 || tokens.iter().any(|t| *t >= 154880)
-    {
-        return Err("invalid text sequence".into());
-    }
-    let source = Path::new(&args[3]);
-    let witness = read_json(Path::new(&args[2]), 64 << 10)?;
-    let out = PathBuf::from(&args[4]);
-    let m = out.symlink_metadata().map_err(err)?;
-    if !m.is_dir()
-        || m.uid() != unsafe { libc::geteuid() }
-        || m.mode() & 0o077 != 0
-        || out.canonicalize().map_err(err)? != out
-        || out.read_dir().map_err(err)?.next().is_some()
-    {
-        return Err("fresh private directory required".into());
-    }
-    let snapshot = "a2b1a6822bf21b8459952e1a0124d00b44f8008167c09f3dbf5099eb4d98deea";
-    if isolate {
-        // Exactly two raw BF16 rows, packed then Rust, evaluated individually.
-        use std::io::Read;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&args[1])
-            .map_err(err)?;
-        if !file.metadata().map_err(err)?.is_file() {
-            return Err("router inputs".into());
-        }
-        let mut raw = Vec::new();
-        file.take(16385).read_to_end(&mut raw).map_err(err)?;
-        if raw.len() != 16384 {
-            return Err("expected two BF16 inputs".into());
-        }
-        ffi::verify_abi()?;
-        let mut device = provider::Metal::open(source, snapshot, &witness)?;
-        let mut sink = Sink {
-            compact: false,
-            capture_state: false,
-            trace_kda0: false,
-            out,
-            files: Default::default(),
-            routes: vec![],
-            bytes: 0,
-        };
-        let observed = (|| -> R<()> {
-            for (name, row) in ["packed", "rust"].iter().zip(raw.chunks_exact(8192)) {
-                let x: Vec<f32> = row
-                    .chunks_exact(2)
-                    .map(|v| f32::from_bits((u16::from_le_bytes([v[0], v[1]]) as u32) << 16))
-                    .collect();
-                let (scores, ids, weights) = graph::isolated_router(&mut device, &x)?;
-                sink.floats(&format!("{name}.corrected.f32"), &scores)?;
-                sink.floats(&format!("{name}.weights.f32"), &weights)?;
-                sink.file(
-                    &format!("{name}.ids.u32"),
-                    &ids.into_iter()
-                        .flat_map(|v| (v as u32).to_le_bytes())
-                        .collect::<Vec<_>>(),
-                )?;
-            }
-            Ok(())
-        })();
-        let (_, close) = device.finish_after(observed)?;
-        let index = json!({"inputs":sha256_hex(&raw),"files":sink.files,"layer":10,"close":close});
-        return sink.file("index.json", &serde_json::to_vec(&index).map_err(err)?);
-    }
-    let mut state = graph::DecodeState::serving(prefill);
-    let mut cache = sequence.then(provider::RowCache::default);
-    let prompt_length = tokens.len();
-    let mut position = 0;
-    while position < tokens.len() {
-        if cold_set {
-            state = graph::DecodeState::default();
-        }
-        let count = if position == 0 && prefill > 1 {
-            prefill
-        } else {
-            1
-        };
-        let chunk = &tokens[position..position + count];
-        let mut sinks = Vec::with_capacity(count);
-        for i in position..position + count {
-            let dest = if sequence {
-                let dir = out.join(format!("p{i:04}"));
-                fs::create_dir(&dir).map_err(err)?;
-                dir
-            } else {
-                out.clone()
-            };
-            sinks.push(Sink {
-                compact: compact && !(probe && i == 210),
-                capture_state,
-                trace_kda0: probe && matches!(i, 148 | 209),
-                out: dest,
-                files: Default::default(),
-                routes: vec![],
-                bytes: 0,
-            });
-        }
-        ffi::verify_abi()?;
-        let mut device = if count > 1 {
-            provider::Metal::open_prompt(source, snapshot, &witness, chunk.len())?
-        } else {
-            provider::Metal::open(source, snapshot, &witness)?
-        };
-        let start = std::time::Instant::now();
-        device.rows = cache.take();
-        let batch = if count > 1 {
-            println!("batched prompt start {count}");
-            graph::prefill(&mut device, &mut sinks, chunk, &mut state)
-        } else {
-            graph::decode(&mut device, &mut sinks[0], chunk[0], &mut state).map(|one| vec![one])
-        };
-        let result = batch.and_then(|rows| {
-            if rows.len() != count {
-                return Err("incomplete prompt".into());
-            }
-            let mut ids = Vec::with_capacity(count);
-            for ((row, id), sink) in rows.into_iter().zip(&mut sinks) {
-                if row.len() != 154880 || sink.routes.len() != 42 {
-                    return Err("incomplete diagnostic".into());
-                }
-                sink.floats("logits.f32", &row)?;
-                sink.file("winner.u32", &(id as u32).to_le_bytes())?;
-                ids.push(id);
-            }
-            Ok(ids)
-        });
-        let elapsed = start.elapsed().as_nanos() as u64;
-        cache = device.rows.take();
-        if let Some(c) = cache.as_mut() {
-            println!("row times ns [load, experts, heads, dense] {:?}", c.times);
-            c.times = [0; 4];
-        }
-        let mut shutdown = false;
-        let finished = device.finish_with_closeout(result, |status| shutdown = status.is_ok());
-        for (j, sink) in sinks.iter_mut().enumerate() {
-            let mut index = json!({"mode":"diagnostic","position":position+j,"input_id":chunk[j],
-                "shutdown_ok":shutdown, "complete":finished.is_ok(), "routes":sink.routes,
-                "vectors":"little-endian float32 flattened", "files":sink.files});
-            if count == 1 {
-                index["elapsed_ns"] = json!(elapsed);
-            } else {
-                index["prefill_rows"] = json!(count);
-                if j == 0 {
-                    index["batch_elapsed_ns"] = json!(elapsed);
-                }
-            }
-            sink.file("index.json", &serde_json::to_vec(&index).map_err(err)?)?;
-        }
-        let (ids, receipt) = finished?;
-        if count > 1 {
-            println!(
-                "batched prompt complete {count} ns {elapsed} logical bytes {} reads {}",
-                receipt["logical_bytes"], receipt["reads"]
-            );
-            position += count;
-            continue;
-        }
-        let id = ids[0];
-        let sink = &mut sinks[0];
-        println!("position {position} diagnostic winner {id} ns {elapsed}");
-        position += 1;
-        if greedy && position == tokens.len() {
-            let stop = match id {
-                154820 | 154827 | 154829 => "terminal",
-                _ if position + 1 == prompt_length + limit => "length",
-                _ => {
-                    tokens.push(id);
-                    continue;
-                }
-            };
-            sink.file(
-                "stop.json",
-                &serde_json::to_vec(&json!({"reason":stop,"positions":position+1-prompt_length}))
-                    .map_err(err)?,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(pulsar_diagnostic)]
-pub fn run() -> R<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.first().is_some_and(|x| {
-        x == "--diagnostic"
-            || x == "--router-pair"
-            || x == "--decode"
-            || x == "--regression"
-            || x == "--teacher"
-            || x == "--greedy"
-    }) {
-        return diagnostic(&args);
-    }
-    Err("diagnostic-only binary".into())
-}
-
-#[cfg(not(pulsar_diagnostic))]
 pub fn run() -> R<()> {
     let mut a: Vec<_> = std::env::args_os().skip(1).collect();
     // This opt-in selects admission bindings only; the numerical path below is shared.

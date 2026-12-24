@@ -76,6 +76,17 @@ jobs:
           rustc --edition=2021 --test crates/serve/src/request.rs -o "$RUNNER_TEMP/serve-admission"
           sha256sum crates/serve/src/{main,request,request_tests}.rs "$RUNNER_TEMP/serve-admission"
           "$RUNNER_TEMP/serve-admission" --test-threads=1 --nocapture
+      # The native GLM sequence entry and the cold qualifier are behind
+      # required-features, so `cargo test --workspace` never compiles them.
+      # Their graph, sparse, sequence and tie tests need neither Metal nor MLX.
+      - name: Test GLM sequence host logic on Linux
+        if: steps.route.outputs.mode == 'FULL_NATIVE'
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/glm-host"
+          cargo test --locked -p mlx-expert-mlp --features glm-native --bin pulsar-glm
+          cargo test --locked -p mlx-expert-mlp --features full-flash-golden --bin qualify-full-flash
+          sha256sum crates/mlx-expert-mlp/src/full_flash/{graph,sparse,sequence,provider,child}.rs
 
   evidence-integrity:
     name: Evidence integrity
@@ -477,6 +488,32 @@ jobs:
             ${{ runner.temp }}/f020-slice2b/qualification/child/report.json
             ${{ runner.temp }}/f020-slice2b/selftest/child/selftest.json
             ${{ runner.temp }}/f020-slice2b/r2-cross-version.json
+      # Compiles and links provider.rs, sequence.rs, child.rs and affine4.c
+      # against the pinned MLX-C for both entries. No checkpoint is present:
+      # the usage refusal proves only that the native entry was linked, since a
+      # build without MLX prints a different message. The four ignored native
+      # controls stay ignored.
+      - name: Build and test native GLM sequence entry (pinned MLX, no checkpoint)
+        run: |
+          set -euo pipefail
+          test -z "$PULSARMLX_MODEL_GGUF"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/glm-native"
+          cargo test --locked -p mlx-expert-mlp --features glm-native --bin pulsar-glm
+          cargo test --locked -p mlx-expert-mlp --features full-flash-golden --bin qualify-full-flash
+          cargo build --locked --release -p mlx-expert-mlp --features glm-native --bin pulsar-glm
+          cargo build --locked --release -p mlx-expert-mlp --features full-flash-golden --bin qualify-full-flash
+          RUSTFLAGS="$RUSTFLAGS --cfg pulsar_diagnostic" CARGO_TARGET_DIR="$RUNNER_TEMP/glm-diagnostic" \
+            cargo check --locked -p mlx-expert-mlp --features full-flash-golden --bin qualify-full-flash
+          if "$CARGO_TARGET_DIR/release/pulsar-glm" 2> "$RUNNER_TEMP/glm-usage.txt"; then
+            echo 'pulsar-glm accepted an empty command line' >&2
+            exit 1
+          fi
+          grep -Fx 'GLM sequence failed: expected a sequence, context or timing mode' "$RUNNER_TEMP/glm-usage.txt"
+          test -z "$PULSARMLX_MODEL_GGUF"
+      - name: Test GLM long-context scorer (synthetic captures)
+        run: |
+          test -z "$PULSARMLX_MODEL_GGUF"
+          .venv/bin/python scripts/ci/run_research_tests.py -s scripts/research/glm53_flash/dogfood -p 'test_score_context.py' -v
       - name: Build exact native F017 producer targets
         run: cargo build -p f017-native --release --all-targets
       - name: Test exact native F017 producer targets

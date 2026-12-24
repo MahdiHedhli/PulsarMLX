@@ -14,6 +14,7 @@ weighted-native = []
 staged-weighted-native = []
 staged-policy-native = []
 real-flash-expert = []
+glm-native = ["mlx-expert-ranges/studio017"]
 full-flash-golden = ["mlx-expert-ranges/studio017"]
 
 [dependencies]
@@ -64,3 +65,8 @@ test = false
 name = "qualify-full-flash"
 path = "src/bin/qualify-full-flash.rs"
 required-features = ["full-flash-golden"]
+
+[[bin]]
+name = "pulsar-glm"
+path = "src/bin/pulsar-glm.rs"
+required-features = ["glm-native"]
