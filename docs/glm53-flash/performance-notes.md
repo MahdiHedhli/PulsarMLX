@@ -665,3 +665,7 @@ take the ordinary `stream_generate` path and `usage.speculative` /
 `usage.speculative_reason` say which ran. Exercised at 4096 / 4097 tokens
 through the real HTTP path with a recording fake speculator, and on the
 Studio with a 5,000-token greedy prompt.
+
+## Neural Engine shared-expert experiment (December 2026)
+
+Packed MLX had lower median latency on both the M1 Ultra and the M2 Max for the tested layer 3 shared expert. At 128 positions, Core ML took 3.18 ms on the Studio and 4.84 ms on the MacBook, versus 2.10 ms and 3.22 ms with packed MLX. Both hosts had 1,561 output values outside the experiment's pointwise tolerance. [Method, code and per-call evidence](../../scripts/research/glm53_flash/ane_prefill/README.md)
