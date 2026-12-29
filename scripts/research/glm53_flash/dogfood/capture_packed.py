@@ -28,7 +28,7 @@ def checked(module, key):
     return data.decode()
 
 
-def install(model, mx, rows, steps, *, router_only=False):
+def install(model, mx, rows, steps, *, router_only=False, context=False):
     from glm53_flash_mlx.glm5_next import language as lang
     from mlx_vlm.models import gated_delta as delta
     bindings = {"language": lang, "delta": delta, "gate": lang._dsv32}
@@ -43,6 +43,9 @@ def install(model, mx, rows, steps, *, router_only=False):
         assert layers[id(layer)] == i
 
     def retain(tag, *values):
+        if context and tag not in ("kda.conv_state", "kda.recurrent_state", "mla.indexer",
+                                  "mla.latent", "mla.selected", "route.ids"):
+            return values[0]
         layer = 0 if tag == "input.embedding" else 45 if tag == "final.norm" else i
         key = f"{layer:02}.{tag}"
         if key in rows:
@@ -66,14 +69,17 @@ def install(model, mx, rows, steps, *, router_only=False):
         return ids, weights
 
     def step(n):
-        expected = position + 1 if i % 4 == 3 else 1
+        expected = position + 1 if i % 4 == 3 else width
         assert int(n) == expected and i not in steps
         steps[i] = position + 1
 
     position = -1
 
-    def begin(pos, absolute=None):
-        nonlocal position
+    width = 1
+
+    def begin(pos, absolute=None, size=1):
+        nonlocal position, width
+        width = size
         assert i in (-1, 44) and (absolute is not None or position + 1 == pos)
         position = pos if absolute is None else absolute
         rows.clear()
@@ -118,6 +124,7 @@ def install(model, mx, rows, steps, *, router_only=False):
     edit("language", "Glm5NextIndexer", "__call__", [
         ("T = packed_full.shape[1]", "T = packed_full.shape[1]\n    observe('mla.indexer', packed_full)\n    record_step(T)")])
     edit("language", "Glm5NextSparseAttention", "__call__", [
+        ("Kv = kv_latent.shape[2]", "observe('mla.selected', topk_indices)\n        Kv = kv_latent.shape[2]"),
         ("topk_indices = self.indexer(", "observe('mla.latent', kv_latent)\n    topk_indices = self.indexer(")])
     edit("language", "Glm5NextDecoderLayer", "_ffn_block", [
         ("m = self.mlp(self.post_attention_layernorm(xc))",
@@ -142,7 +149,7 @@ def main():
     os.umask(0o077)
     parity = sys.argv[1] == "--g1"
     sequence = sys.argv[1] == "--decode"
-    g2 = sys.argv[1] in ("--regression", "--g2", "--router-pair")
+    g2 = sys.argv[1] in ("--regression", "--g2", "--router-pair", "--context")
     token, dest, loader, upstream, site, pack = sys.argv[2 if parity or sequence or g2 else 1:]
     tokens = json.loads(Path(token).read_bytes()) if sequence or g2 else [int(token)]
     dest = Path(dest)
@@ -209,6 +216,104 @@ def isolated_gate(lm, mx, np, plan, dest):
     mx.synchronize()
     with (dest / "index.json").open("x") as out:
         json.dump(dict(inputs=plan["sha256"], files=files, layer=10), out, sort_keys=True)
+
+
+def focus_control(lm, mx, np, tokens, dest, carry):
+    """Isolate the observed head-31 key edge and the first layer-0 input jump."""
+    from glm53_flash_mlx.glm5_next import language as lang
+    checked(lang, "language")
+    layer = lm.model.layers[0]
+    assert len(tokens) == 211 and layer.is_linear
+    def witness(pos):
+        raw = read_bytes(pos)
+        a = np.frombuffer(raw, "<f4")
+        assert a.size == 1163328 and np.isfinite(a).all()
+        return a
+    checks = dict(line.split() for line in (carry / "stdout.jsonl").read_text().splitlines()
+                  if len(line.split()) == 2 and line.split()[0].isdigit())
+    def read_bytes(pos):
+        raw = (carry / "rows" / f"{pos}.f32").read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == checks[str(pos)]
+        return raw
+    def save(name, arr):
+        x = np.asarray(arr.astype(mx.float32), dtype="<f4").reshape(-1)
+        assert np.isfinite(x).all()
+        raw = x.tobytes()
+        with (dest / (name + ".f32")).open("xb") as f:
+            f.write(raw)
+        print(name, hashlib.sha256(raw).hexdigest(), flush=True)
+        return x
+
+    h = lm.model.embed_tokens(mx.array([[tokens[202]]], dtype=mx.int32))
+    x = mx.contiguous(mx.broadcast_to(h[:, :, None, :], (1, 1, 4, 4096)))
+    xc, post, comb = layer.attn_hc(x)
+    y = layer.input_layernorm(xc)
+    mx.eval(h, xc, post, comb, y)
+    assert np.array_equal(save("normalized", y), witness(202)[:4096])
+    save("collapsed", xc)
+    save("embedding", h)
+    save("post", post)
+    save("comb", comb)
+
+    prev, row = witness(166), witness(167)
+    # Three stored history taps, then the newest raw projection.
+    raw = np.concatenate([prev[4096:77824], row[53248:77824]])
+    z = mx.array(raw.reshape(1, 4, 24576), dtype=mx.bfloat16)
+    pre = layer.self_attn.conv1d(z)
+    k = lang.nn.silu(pre)[..., 8192:16384].reshape(1, 1, 64, 128)
+    kk = lang._l2norm(k.astype(mx.float32)).astype(mx.bfloat16)
+    mx.eval(pre, k, kk)
+    assert np.array_equal(save("k", kk), row[86016:94208])
+    save("raw_k", pre[..., 8192:16384])
+    save("silu_k", k)
+
+
+def carry_control(lm, mx, np, tokens, dest):
+    """Only layer-zero KDA on the existing M history. No logits or grading."""
+    from glm53_flash_mlx.glm5_next import language as lang
+    from mlx_vlm.models import gated_delta as delta
+    checked(lang, "language")
+    checked(delta, "delta")
+    layer = lm.model.layers[0]
+    assert layer.is_linear and layer.self_attn.fuse_in and len(tokens) == 211
+    cache = lm.make_cache()[0]
+    emb = lm.model.embed_tokens
+    current = {}
+    original = delta.gated_delta_kernel
+    counts = []
+    def capture(q, k, v, g, beta, state, *rest, **kw):
+        counts.append(q.shape[1])
+        if q.shape[1] == 1:
+            current.update(q=q, k=k, v=v, decay=g, beta=beta)
+        return original(q, k, v, g, beta, state, *rest, **kw)
+    delta.gated_delta_kernel = capture
+    try:
+        for j in range(147, 211):
+            # The first packed embedding call takes all 149 real prompt IDs.
+            h = emb(mx.array([tokens[:149] if j == 147 else [tokens[j]]], dtype=mx.int32))
+            if j == 147:
+                h = h[:, :148]
+            x = mx.contiguous(mx.broadcast_to(h[:, :, None, :], (1, h.shape[1], 4, 4096)))
+            inp = layer.input_layernorm(layer.attn_hc(x)[0])
+            current.clear()
+            y = layer.self_attn(inp, lang.create_ssm_mask(h, cache), cache)
+            mx.eval(cache.state, y)
+            if j == 147:
+                continue
+            assert counts[-1] == 1 and len(current) == 5
+            values = [inp, cache[0], current["q"], current["k"], current["v"],
+                      current["beta"], current["decay"], cache[1], y]
+            assert [a.size for a in values] == [4096,73728,8192,8192,8192,64,8192,1048576,4096]
+            assert all(a.dtype == (mx.float32 if k in (6,7) else mx.bfloat16)
+                       for k,a in enumerate(values))
+            data = b"".join(np.asarray(a.astype(mx.float32),dtype="<f4").tobytes() for a in values)
+            assert np.isfinite(np.frombuffer(data, "<f4")).all()
+            with (dest / f"{j}.f32").open("xb") as fp:
+                fp.write(data)
+            print(j, hashlib.sha256(data).hexdigest(), flush=True)
+        assert counts == [148] + [1] * 63
+    finally:
+        delta.gated_delta_kernel = original
 
 
 def forget_control(lm, mx, np, prompt, dest):
@@ -357,6 +462,90 @@ def output_control(lm, mx, np, prompt, dest):
         json.dump(results, f, allow_nan=False)
 
 
+# The complete, previously frozen real-generation-v1 long-synthesis user turn.
+# A single-stream causal append. Heads end real chunks, never peek into later input.
+CONTEXT_HASH = "8670dce17efd1a418e3c049d9e6482e4ac7f74a4dd500e6e727e85cce500615d"
+HEADS = (33, 2047, 2051, 2083)
+ENDS = (33, *range(273, 1954, 240), 2047, 2051, 2083, 2319, 2555, 2791, 2792)
+
+
+def capture_context(lm, store, mx, np, prompt, dest, terminal):
+    assert len(prompt) == 2792 and all(type(x) is int and 0 <= x < 154880 for x in prompt)
+    assert hashlib.sha256(np.array(prompt, "<u4").tobytes()).hexdigest() == CONTEXT_HASH
+    rows, steps = {}, {}
+    cache = lm.make_cache()
+    begin = install(lm, mx, rows, steps, context=True)
+    tokens, forced = list(prompt), []
+    start = 0
+    for end in (*ENDS, *range(2793, 2801)):
+        if start >= 2792:
+            assert winner not in terminal
+            forced.append(winner)
+            tokens.append(winner)
+        assert 1 <= end - start <= 255 and len(tokens) >= end
+        begin(end - 1, end - 1, end - start)
+        ids = mx.array([tokens[start:end]], dtype=mx.int32)
+        print("context append", start, end, flush=True)
+        logits = lm(inputs=ids, cache=cache, num_logits_to_keep=1).logits
+        assert logits.shape == (1, 1, 154880) and len(steps) == 45
+        top = mx.argmax(logits[0, -1])
+        mx.eval(logits, top, [c.state for c in cache])
+        winner = int(top.item())
+        if end in HEADS or end >= 2792:
+            folder = dest / f"p{end-1:04}"
+            folder.mkdir(mode=0o700)
+            files, routes = {}, []
+
+            def floats(name, arr):
+                name += ".f32"
+                assert arr.size and np.isfinite(arr).all() and name not in files
+                raw = arr.astype("<f4", copy=False).tobytes()
+                with (folder / name).open("xb") as f:
+                    f.write(raw)
+                files[name] = dict(shape=list(arr.shape), bytes=len(raw),
+                                   sha256=hashlib.sha256(raw).hexdigest())
+
+            values = np.asarray(logits[0, -1].astype(mx.float32))
+            assert winner == np.argmax(values)
+            floats("logits", values)
+            for i in range(45):
+                def get(tag):
+                    a, = rows[f"{i:02}.{tag}"]
+                    return np.asarray(a.astype(mx.float32))
+                if i >= 3:
+                    experts = get("route.ids").reshape(end-start, 8)[-1]
+                    assert len(set(experts)) == 8 and (experts >= 0).all() and (experts < 288).all()
+                    routes.append([int(v) for v in experts])
+                for tag in (("mla.latent", "mla.indexer") if i % 4 == 3 else
+                            ("kda.conv_state", "kda.recurrent_state")):
+                    a = get(tag)
+                    if tag.startswith("mla."):
+                        assert a.size == end * (512 if tag.endswith("latent") else 257)
+                    floats(f"{i:02}.{tag}", a)
+                if i % 4 == 3 and end > 2048:
+                    idx = get("mla.selected").reshape(end-start, -1)[-1]
+                    assert (idx >= -1).all() and (idx < end).all()
+                    valid = idx[idx >= 0]
+                    assert len(set(valid)) == len(valid) == 2048 + end % 4
+                    assert set(range(end-end % 4, end)) <= set(valid)
+                    floats(f"{i:02}.mla.selected", valid)
+                assert steps[i] == end
+                floats(f"{i:02}.state.offset", np.asarray([end]))
+            with (folder / "index.json").open("x") as f:
+                json.dump(dict(position=end-1, input_id=tokens[end-1], winner=winner, routes=routes,
+                               files=files, start=start, end=end), f, sort_keys=True, allow_nan=False)
+        print("context position", end-1, "winner", winner, flush=True)
+        start = end
+    mx.synchronize()
+    stats = store.stats()
+    assert not stats.get("fill_failures") and not stats.get("poisoned")
+    assert store.prefill_mode == "stream" and stats["stream_waves"] > 0
+    print("context streaming", store.capacity, stats["stream_waves"], flush=True)
+    with (dest / "context.json").open("x") as f:
+        json.dump(dict(prompt=prompt, forced=forced, ends=ENDS, heads=HEADS, input_sha256=CONTEXT_HASH),
+                  f, allow_nan=False)
+
+
 def generate(mx, mode, plan, dest, site, pack):
     import numpy as np
     import run_offload
@@ -370,13 +559,18 @@ def generate(mx, mode, plan, dest, site, pack):
         assert hashlib.sha256(Path(mod.__file__).read_bytes()).hexdigest() == expected
     model, processor, config, store, eager = run_offload.load_offloaded(
         pack, 60., lazy=True, store_policy="slot", warm_start=False, wire=False,
-        coalesce_gap_experts=0, write_mode="per-expert")
+        coalesce_gap_experts=0, write_mode="per-expert",
+        # Transient expert stacks for multirow long-prefill waves only.
+        # Preserve slot capacity, wave boundaries, precision and decode.
+        prefill_mode="stream" if mode == "--context" else "store")
     try:
         assert store.num_experts == 288 and eager == 42
         policy = stop_policy.build(pack, processor.tokenizer, version="glm5-eos-v1")
         stop_policy.apply(processor, policy)
         terminal = policy["terminal_ids"]
         assert set(terminal) == {154820, 154827, 154829}
+        if mode == "--context":
+            return capture_context(model.language_model, store, mx, np, plan["prompt"], dest, terminal)
         if mode == "--router-pair":
             return isolated_gate(model.language_model, mx, np, plan, dest)
         regression = mode == "--regression"
@@ -409,6 +603,11 @@ def generate(mx, mode, plan, dest, site, pack):
             assert plan["serving_prefill"] and history["prefill"] == len(prompt)-1 == 148
             assert not set(terminal).intersection(history["tokens"][:62])
         lm = model.language_model
+        if probe and plan.get("focus_carry"):
+            return focus_control(lm, mx, np, prompt + history["tokens"][:62], dest,
+                                 Path(plan["focus_carry"]))
+        if probe and plan.get("carry_control"):
+            return carry_control(lm, mx, np, prompt + history["tokens"][:62], dest)
         if probe and plan.get('forget_control'):
             return forget_control(lm, mx, np, prompt, dest)
         if probe and plan.get('output_control'):

@@ -52,10 +52,9 @@ impl FlashRows {
         super::text_config::admit(&rows.src)?;
         Ok(rows)
     }
-    /// Only a joined diagnostic prefill reads multiple prompt positions
+    /// A joined serving prefill reads multiple prompt positions
     /// through a single descriptor set. Preserve the same aggregate ceiling
     /// as those positions read separately. Never count future decode tokens.
-    #[cfg(pulsar_diagnostic)]
     pub fn new_checked_prompt(
         path: &Path,
         snapshot: &str,

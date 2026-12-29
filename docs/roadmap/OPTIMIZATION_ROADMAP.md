@@ -151,6 +151,35 @@ admits a 70e9-byte expert-cache ceiling on its specified 128 GB configuration;
 80e9 is not admitted there. Neither value is a native default, a spare-memory
 allowance for double buffering, nor a budget transferable to the 64 GB host.
 
+#### G3 measurement on 19 December 2026
+
+The seven-trace OPT-02 replay (research commit `18980a8a`, which is not in this repository) recovered historical
+macro means of 75.918 and 63.700 decode misses/token at 100 and 117 slots/layer.
+Across 1,273 decode steps, fixed and shared 4,914-slot LFU-decay had 64.24 and
+61.80 misses/token. Fixed and shared hindsight reached 32.04 and 26.59.
+Sharing saved 3.8% at LFU but increased first-eight misses from 84.98 to
+87.59 per token. Hindsight assumes future knowledge. The traces use complete
+expert slots with 69,561,483,264 payload bytes, distinct from the native tile
+cache. These gaps cannot predict native speedup.
+
+In the [G3 S run](../glm53-flash/g3-corrections-20261219.md), native decode
+delivered 0.16967 tokens/s across 192 unprofiled steps. A separate 64-step
+profile spent 150.28 of 369.66 s in tile reads. The first eight steps missed
+5,205 blocks (25.35 GB logical), the later 56 missed 29,709 (140.18 GB).
+A miss can hit the OS file cache. Holding everything else fixed, avoiding
+10% of that read time would save at most 15.03 s, about 0.235 s/token.
+If all of that time were on the critical path with zero replacement cost,
+that is about 1.042× on the profiled sample. This is a sensitivity calculation.
+
+Next compare one admission policy that protects reused blocks against the
+current tile LRU at the same 32 GiB host payload limit. Keep provider order,
+the complete live set and last-use fences. Check token and route identity,
+logical bytes, completed latency, memory and cleanup in both decode windows.
+The current path synchronizes partition results to the host, reads and
+assembles owned tiles and waits for projection output. TensorFold's shared
+events and direct slot fills address distinct costs. Test them separately
+only after isolating miss costs. No runtime optimization was applied here.
+
 ### OPT-03: double buffering is an experiment, not an automatic speedup
 
 Use a deterministic shard/tensor/plane offset index, checked positional reads,

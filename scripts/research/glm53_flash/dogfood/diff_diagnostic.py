@@ -4,7 +4,8 @@ import json
 from pathlib import Path
 import sys
 
-sys.path.append(sys.argv[1])
+if __name__ == "__main__":
+    sys.path.append(sys.argv[1])
 import numpy as np
 
 

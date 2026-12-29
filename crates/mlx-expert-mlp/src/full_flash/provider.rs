@@ -17,7 +17,6 @@ extern "C" {
         stream: crate::ffi::mlx_stream,
     ) -> i32;
     fn studio017_limits() -> i32;
-    #[cfg(pulsar_diagnostic)]
     fn mlx_clear_cache() -> i32;
     fn studio017_affine4_checked_v2(
         x: *const u16,
@@ -69,16 +68,49 @@ fn decode(dtype: &str, bytes: &[u8]) -> R<Vec<f32>> {
 }
 // A sequence owns this cache from its first token through final closeout.
 // Keys never cross a model or process. Retain original per-descriptor reads.
-#[cfg(pulsar_diagnostic)]
-#[derive(Default)]
 pub struct RowCache {
+    payload_limit: usize,
     blocks: std::collections::HashMap<(String, Option<usize>, usize), (u64, [Vec<u8>; 3])>,
     bytes: usize,
     clock: u64,
-    pub times: [u64; 4],
+    pub profile: bool,
+    counters: [u64; 14],
 }
-#[cfg(pulsar_diagnostic)]
 impl RowCache {
+    pub fn new(payload_limit: usize) -> Self {
+        Self {
+            payload_limit,
+            blocks: Default::default(),
+            bytes: 0,
+            clock: 0,
+            profile: false,
+            counters: [0; 14],
+        }
+    }
+
+    fn start(&self) -> Option<std::time::Instant> {
+        self.profile.then(std::time::Instant::now)
+    }
+    fn add(&mut self, i: usize, t: Option<std::time::Instant>) {
+        if let Some(t) = t {
+            self.counters[i] += t.elapsed().as_nanos() as u64;
+        }
+    }
+    // Read and copy are subsets of block acquisition. Projection timings
+    // include host conversion and synchronization, not just device work.
+    pub fn take_profile(&mut self) -> Option<serde_json::Value> {
+        if !self.profile {
+            return None;
+        }
+        let t = std::mem::take(&mut self.counters);
+        Some(
+            serde_json::json!({"block_ns":t[0],"expert_ns":t[1],"head_ns":t[2],"dense_ns":t[3],
+            "tile_read_ns":t[4],"assemble_ns":t[5],"partition_ns":t[6],"router_aux_ns":t[7],
+            "miss_bytes":t[8],"blocks":t[9],"misses":t[10],"affine4_setup_ns":t[11],
+            "affine4_apply_wait_ns":t[12],"import8_ns":t[13],"cache_bytes":self.bytes}),
+        )
+    }
+
     fn project(
         &mut self,
         source: &FlashRows,
@@ -100,12 +132,19 @@ impl RowCache {
             let key = (path.to_owned(), group, row);
             let n = (m.rows - row).min(SIZE);
             self.clock += 1;
-            let begin = std::time::Instant::now();
+            let begin = self.start();
+            if self.profile {
+                self.counters[9] += 1;
+            }
             if !self.blocks.contains_key(&key) {
                 let weight_len = n * m.cols * m.bits as usize / 8;
                 let coeff_len = n * (m.cols / 64) * 2;
                 let need = weight_len + 2 * coeff_len;
-                while self.bytes + need > (32usize << 30) {
+                let room = self
+                    .payload_limit
+                    .checked_sub(need)
+                    .ok_or("cache block too large")?;
+                while self.bytes > room {
                     let oldest = self
                         .blocks
                         .iter()
@@ -121,23 +160,34 @@ impl RowCache {
                     Vec::with_capacity(coeff_len),
                 ];
                 for off in (0..n).step_by(MAX_ROWS) {
+                    let start = self.start();
                     let tile = source
                         .tile(m, row + off, (n - off).min(MAX_ROWS))
                         .map_err(err)?;
+                    self.add(4, start);
+                    let stamp = self.start();
                     for (dst, src) in blocks.iter_mut().zip(tile) {
                         dst.extend_from_slice(&src);
                     }
+                    self.add(5, stamp);
                 }
                 if blocks.iter().map(Vec::len).sum::<usize>() != need {
                     return Err("block geometry".into());
                 }
                 self.blocks.insert(key.clone(), (self.clock, blocks));
                 self.bytes += need;
+                if self.profile {
+                    self.counters[8] += need as u64;
+                    self.counters[10] += 1;
+                }
             }
             let (stamp, [pw, sc, bi]) = self.blocks.get_mut(&key).unwrap();
             *stamp = self.clock;
-            self.times[0] += begin.elapsed().as_nanos() as u64;
-            let compute = std::time::Instant::now();
+            let compute = begin.map(|start| {
+                let t = std::time::Instant::now();
+                self.counters[0] += (t - start).as_nanos() as u64;
+                t
+            });
             result.extend(oriented_tile(
                 ctx,
                 m.cols,
@@ -148,6 +198,7 @@ impl RowCache {
                 bi,
                 Some(x),
                 transpose,
+                self.profile.then_some(&mut self.counters),
             )?);
             let i = if m.bits == 4 {
                 1
@@ -156,14 +207,13 @@ impl RowCache {
             } else {
                 3
             };
-            self.times[i] += compute.elapsed().as_nanos() as u64;
+            self.add(i, compute);
         }
         Ok(result)
     }
 }
 
 pub struct Metal {
-    #[cfg(pulsar_diagnostic)]
     pub rows: Option<RowCache>,
     src: FlashRows,
     ctx: NativeContext,
@@ -173,7 +223,6 @@ impl Metal {
         let src = FlashRows::new_checked_text(root, snapshot, w).map_err(err)?;
         Self::open_source(src)
     }
-    #[cfg(pulsar_diagnostic)]
     pub fn open_prompt(
         root: &Path,
         snapshot: &str,
@@ -196,7 +245,6 @@ impl Metal {
         Ok(Self {
             src,
             ctx,
-            #[cfg(pulsar_diagnostic)]
             rows: None,
         })
     }
@@ -256,16 +304,18 @@ fn finish_context(
     let peak = native::peak_memory().map_err(err);
     drop(ctx);
     // SAFETY: the linked MLX C ABI takes no arguments. Only release the
-    // diagnostic child's cache, after synchronization and context drop.
-    #[cfg(pulsar_diagnostic)]
-    let cache_status = unsafe { mlx_clear_cache() };
+    // current child's cache, after synchronization and context drop.
+    let cache_status = if crate::SEQUENCE_ENTRY {
+        unsafe { mlx_clear_cache() }
+    } else {
+        0
+    };
     native::drain_residual_error("studio017 teardown");
     let (live, freed) = native::handle_census();
     let messages = native::handler_messages();
     let operation_messages = native::affine_operation_messages();
     let cleanup = native::cleanup_errors();
     let mut errors = Vec::new();
-    #[cfg(pulsar_diagnostic)]
     if cache_status != 0 {
         errors.push(format!("MLX cache clear failed: {cache_status}"));
     }
@@ -310,6 +360,9 @@ fn finish_context(
 
 #[derive(Default)]
 struct AffineEvents {
+    timer: Option<std::time::Instant>,
+    setup: u64,
+    apply_wait: u64,
     primary: Option<String>,
     cleanup_failed: bool,
 }
@@ -337,11 +390,24 @@ unsafe extern "C" fn affine_event(
         }
         return 4;
     }
+    // release_retained_affine4 only emits cleanup events, handled above.
+    if state.is_null() {
+        return 4;
+    }
+    // SAFETY: all non-cleanup notifications borrow this invocation's events.
+    let e = unsafe { &mut *state.cast::<AffineEvents>() };
+    if let Some(t) = e.timer {
+        if name.starts_with("mlx_fast_metal_kernel_config_set_thread_group(") {
+            e.setup = t.elapsed().as_nanos() as u64;
+        } else if name == "mlx_synchronize(s)" {
+            e.apply_wait = (t.elapsed().as_nanos() as u64).saturating_sub(e.setup);
+        }
+    }
     let message = native::affine_operation_message();
     if status == 0 && message.is_none() {
         return 0;
     }
-    let error = unsafe { &mut (*state.cast::<AffineEvents>()).primary };
+    let error = &mut e.primary;
     if error.is_none() {
         let message = message.map(|m| format!(": {m}")).unwrap_or_default();
         *error = Some(format!(
@@ -355,7 +421,67 @@ unsafe extern "C" fn affine_event(
     }
 }
 
+impl Metal {
+    fn project_prompt(
+        &mut self,
+        base: &str,
+        key: &str,
+        input: &[f32],
+        count: usize,
+        d: usize,
+        n: usize,
+    ) -> R<Vec<f32>> {
+        if !(2..=255).contains(&count) || input.len() != count * d {
+            return Err("prefill projection geometry".into());
+        }
+        let started = std::time::Instant::now();
+        let path = format!("{base}.{key}");
+        let m = self.src.matrix(&path, None).map_err(err)?;
+        if (m.rows, m.cols, m.bits) != (n, d, 8) {
+            return Err("prefill matrix geometry".into());
+        }
+        let mut blocks = [Vec::new(), Vec::new(), Vec::new()];
+        for off in (0..n).step_by(MAX_ROWS) {
+            let tile = self
+                .src
+                .tile(&m, off, (n - off).min(MAX_ROWS))
+                .map_err(err)?;
+            for (dest, src) in blocks.iter_mut().zip(tile) {
+                dest.extend_from_slice(&src);
+            }
+        }
+        let [pw, sc, bi] = blocks;
+        let ready = std::time::Instant::now();
+        let y = native_tile(
+            &self.ctx,
+            d,
+            8,
+            n,
+            &pw,
+            &sc,
+            &bi,
+            Some(input),
+            true,
+            count,
+            None,
+        )?;
+        if let Some(cache) = self.rows.as_mut() {
+            if cache.profile {
+                cache.counters[0] += (ready - started).as_nanos() as u64;
+            }
+            if cache.profile {
+                cache.counters[3] += ready.elapsed().as_nanos() as u64;
+            }
+        }
+        Ok(y)
+    }
+}
+
 impl Provider for Metal {
+    fn allow_cutoff_ties(&self) -> bool {
+        // Membership policy belongs to the entry point, independent of cache ownership.
+        crate::SEQUENCE_ENTRY
+    }
     fn linear(&mut self, path: &str, g: Option<usize>, x: &[f32]) -> R<Vec<f32>> {
         if path.ends_with(".mlp.gate") {
             if g.is_some() || x.len() != 4096 {
@@ -367,6 +493,7 @@ impl Provider for Metal {
             }
             let weights = decode(&dt, &raw)?;
             let mut y = vec![0.; 288];
+            let start = self.rows.as_ref().and_then(RowCache::start);
             // SAFETY: self.ctx owns this same-thread stream for the synchronous
             // call; aux borrows it without retaining or freeing it.
             if unsafe {
@@ -384,13 +511,15 @@ impl Provider for Metal {
             {
                 return Err("native F32 router".into());
             }
+            if let Some(c) = self.rows.as_mut() {
+                c.add(7, start);
+            }
             return Ok(y);
         }
         let m = self.src.matrix(path, g).map_err(err)?;
         if x.len() != m.cols || (m.bits == 4) != path.contains(".switch_mlp.") {
             return Err("packed width/recipe".into());
         }
-        #[cfg(pulsar_diagnostic)]
         if let Some(cache) = self.rows.as_mut() {
             return cache.project(&self.src, &self.ctx, &m, path, g, x, true);
         }
@@ -414,7 +543,6 @@ impl Provider for Metal {
     // The serving prefill uses one QMM over the real prompt matrix. Read
     // checked row tiles and concatenate only on the output axis. Do not
     // include decode rows or change the original block layout for them.
-    #[cfg(pulsar_diagnostic)]
     fn prefill_inputs(&mut self, base: &str, rows: &[Vec<f32>]) -> R<Vec<f32>> {
         const D: usize = 4096;
         const N: usize = 24896;
@@ -462,51 +590,45 @@ impl Provider for Metal {
             Some(&x),
             true,
             rows.len(),
+            None,
         )?;
         if let Some(cache) = self.rows.as_mut() {
-            cache.times[0] += (started - load).as_nanos() as u64;
-            cache.times[3] += started.elapsed().as_nanos() as u64;
+            if cache.profile {
+                cache.counters[0] += (started - load).as_nanos() as u64;
+            }
+            if cache.profile {
+                cache.counters[3] += started.elapsed().as_nanos() as u64;
+            }
         }
         Ok(result)
     }
 
-    #[cfg(pulsar_diagnostic)]
-    fn prefill_gate(&mut self, base: &str, key: &str, input: &[f32], count: usize) -> R<Vec<f32>> {
-        const N: usize = 8192;
-        const D: usize = 128;
-        if !matches!(key, "g_b_proj" | "forget_gate.f_b_proj")
-            || !(2..=255).contains(&count)
-            || input.len() != count * D
-        {
-            return Err("gate prefill input geometry".into());
+    fn prefill_linear(
+        &mut self,
+        base: &str,
+        key: &str,
+        input: &[f32],
+        count: usize,
+    ) -> R<Vec<f32>> {
+        let (d, n) = match key {
+            "g_b_proj" | "forget_gate.f_b_proj" => (128, 8192),
+            "o_proj" => (8192, 4096),
+            _ => return Err("unexpected KDA prefill projection".into()),
+        };
+        self.project_prompt(base, key, input, count, d, n)
+    }
+    fn prefill_dense(&mut self, base: &str, key: &str, input: &[f32], count: usize) -> R<Vec<f32>> {
+        if !base.ends_with(".mlp") {
+            return Err("not a dense MLP".into());
         }
-        let started = std::time::Instant::now();
-        let path = format!("{base}.{key}");
-        let m = self.src.matrix(&path, None).map_err(err)?;
-        if (m.rows, m.cols, m.bits) != (N, D, 8) {
-            return Err("gate prefill matrix geometry".into());
-        }
-        let mut blocks = [Vec::new(), Vec::new(), Vec::new()];
-        for off in (0..N).step_by(MAX_ROWS) {
-            let tile = self
-                .src
-                .tile(&m, off, (N - off).min(MAX_ROWS))
-                .map_err(err)?;
-            for (dest, src) in blocks.iter_mut().zip(tile) {
-                dest.extend_from_slice(&src);
-            }
-        }
-        let [pw, sc, bi] = blocks;
-        let ready = std::time::Instant::now();
-        let y = native_tile(&self.ctx, D, 8, N, &pw, &sc, &bi, Some(input), true, count)?;
-        if let Some(cache) = self.rows.as_mut() {
-            cache.times[0] += (ready - started).as_nanos() as u64;
-            cache.times[3] += ready.elapsed().as_nanos() as u64;
-        }
-        Ok(y)
+        let (d, n) = match key {
+            "up_proj" | "gate_proj" => (4096, 12288),
+            "down_proj" => (12288, 4096),
+            _ => return Err("unknown dense projection".into()),
+        };
+        self.project_prompt(base, key, input, count, d, n)
     }
 
-    #[cfg(pulsar_diagnostic)]
     fn prefill_key(&mut self, base: &str, h: usize, kv: &[f32]) -> R<Vec<f32>> {
         let path = format!("{base}.embed_q");
         let m = self.src.matrix(&path, Some(h)).map_err(err)?;
@@ -529,6 +651,7 @@ impl Provider for Metal {
         }
         let a: Vec<_> = c.iter().map(|x| -*x).collect();
         let mut out = [0u32; 8];
+        let start = self.rows.as_ref().and_then(RowCache::start);
         // SAFETY: self.ctx remains live on its owning thread throughout aux.
         if unsafe {
             studio017_aux(
@@ -545,6 +668,9 @@ impl Provider for Metal {
         {
             return Err("native router partition".into());
         }
+        if let Some(c) = self.rows.as_mut() {
+            c.add(6, start);
+        }
         Ok(out.iter().map(|&i| i as usize).collect())
     }
 }
@@ -559,7 +685,7 @@ pub(crate) fn copied_tile(
     bi: &[u8],
     x: Option<&[f32]>,
 ) -> R<Vec<f32>> {
-    oriented_tile(ctx, cols, bits, n, pw, sc, bi, x, true)
+    oriented_tile(ctx, cols, bits, n, pw, sc, bi, x, true, None)
 }
 
 fn oriented_tile(
@@ -572,14 +698,11 @@ fn oriented_tile(
     bi: &[u8],
     x: Option<&[f32]>,
     transpose: bool,
+    timing: Option<&mut [u64; 14]>,
 ) -> R<Vec<f32>> {
     if !matches!(bits, 4 | 8)
         || n == 0
-        || n > if cfg!(pulsar_diagnostic) {
-            4096
-        } else {
-            MAX_ROWS
-        }
+        || n > 4096
         || cols == 0
         || cols > 24576
         || cols % 64 != 0
@@ -605,7 +728,10 @@ fn oriented_tile(
         if ctx.has_deferred_release() {
             return Err("unconfirmed prior affine4 stream completion".into());
         }
-        let mut events = AffineEvents::default();
+        let mut events = AffineEvents {
+            timer: timing.as_ref().map(|_| std::time::Instant::now()),
+            ..Default::default()
+        };
         let mut retained = std::ptr::null_mut();
         let rc = unsafe {
             studio017_affine4_checked_v2(
@@ -622,6 +748,10 @@ fn oriented_tile(
                 &mut retained,
             )
         };
+        if let Some(c) = timing {
+            c[11] += events.setup;
+            c[12] += events.apply_wait;
+        }
         if !retained.is_null() {
             // SAFETY: the C bridge transferred ownership to the prechecked
             // single slot on the same-thread context. Release needs a successful drain.
@@ -643,7 +773,7 @@ fn oriented_tile(
             &out.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
         );
     }
-    native_tile(ctx, cols, bits, n, pw, sc, bi, x, transpose, 1)
+    native_tile(ctx, cols, bits, n, pw, sc, bi, x, transpose, 1, timing)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -658,24 +788,31 @@ fn native_tile(
     x: Option<&[f32]>,
     transpose: bool,
     batch: usize,
+    timing: Option<&mut [u64; 14]>,
 ) -> R<Vec<f32>> {
     let reduction = if transpose { cols } else { n };
     if batch == 0
         || batch > 255
         || (batch > 1
-            && (!matches!((n, cols), (24896, 4096) | (8192, 128))
-                || bits != 8
+            && (!matches!(
+                (n, cols),
+                (24896, 4096) | (8192, 128) | (4096, 8192) | (12288, 4096) | (4096, 12288)
+            ) || bits != 8
                 || !transpose
                 || x.is_none()))
         || x.is_some_and(|v| v.len() != batch * reduction)
     {
         return Err("invalid native projection batch".into());
     }
+    let start = timing.as_ref().map(|_| std::time::Instant::now());
     let w = ctx
         .import(Dtype::U32, &[n, cols * bits as usize / 32], pw)
         .map_err(err)?;
     let scale = ctx.import(Dtype::BF16, &[n, cols / 64], sc).map_err(err)?;
     let bias = ctx.import(Dtype::BF16, &[n, cols / 64], bi).map_err(err)?;
+    if let (Some(c), Some(t)) = (timing, start) {
+        c[13] += t.elapsed().as_nanos() as u64;
+    }
     let z = if let Some(x) = x {
         let mut raw = Vec::with_capacity(x.len() * 2);
         for t in x {

@@ -1,9 +1,15 @@
-//! GLM-5.3-Flash mixed-4/8 text-only graph. Prompt prefill and incremental short-context decode.
+//! GLM-5.3-Flash mixed-4/8 text-only graph. Prompt prefill and incremental causal decode.
 //! No reference, expected ID/logits, route override, or sampling input.
 //! Backend tensors use f32 buffers to carry represented bf16/F32 checkpoint values on the host.
 //! Packed matmuls, the router projection and original argpartition are provider operations.
+#[path = "sparse.rs"]
+mod sparse;
+
 pub type R<T> = Result<T, String>;
 pub trait Provider {
+    fn allow_cutoff_ties(&self) -> bool {
+        false
+    }
     /// Real affine module (without ".weight"). group selects expert/head on axis 0.
     /// Packed projection input and result are represented BF16. Unpacked .mlp.gate is F32.
     fn linear(&mut self, path: &str, group: Option<usize>, x: &[f32]) -> R<Vec<f32>>;
@@ -12,23 +18,30 @@ pub trait Provider {
     /// One dequantized row of the untied embedding module, returned as represented BF16.
     fn embedding(&mut self, path: &str, token: usize) -> R<Vec<f32>>;
     /// Prompt rows only. Each output row is Q, K, V, forget A, gate A, beta.
-    #[cfg(pulsar_diagnostic)]
     fn prefill_inputs(&mut self, _base: &str, _rows: &[Vec<f32>]) -> R<Vec<f32>> {
         Err("batched KDA projection unavailable".into())
     }
-    /// Second forget or output-gate projection over all real prefill rows, before recurrence.
-    #[cfg(pulsar_diagnostic)]
-    fn prefill_gate(
+    /// KDA gates before recurrence and output after all chronological updates.
+    fn prefill_linear(
         &mut self,
         _base: &str,
         _key: &str,
         _input: &[f32],
         _count: usize,
     ) -> R<Vec<f32>> {
-        Err("batched KDA gate projection unavailable".into())
+        Err("batched KDA projection unavailable".into())
+    }
+    /// One dense FFN projection over all rows of the actual append.
+    fn prefill_dense(
+        &mut self,
+        _base: &str,
+        _key: &str,
+        _input: &[f32],
+        _count: usize,
+    ) -> R<Vec<f32>> {
+        Err("dense prefill projection unavailable".into())
     }
     /// Serving prefill uses the same head matrix with the opposite orientation.
-    #[cfg(pulsar_diagnostic)]
     fn prefill_key(&mut self, _base: &str, _head: usize, _kv: &[f32]) -> R<Vec<f32>> {
         Err("prefill K projection unavailable".into())
     }
@@ -39,7 +52,14 @@ pub trait Witness {
     /// The witness sink can hash raw F32 lanes or capture them under its own fixed budget.
     /// Errors, including cancellation, propagate before the next operation.
     fn vector(&mut self, layer: usize, name: &str, x: &[f32]) -> R<()>;
-    fn route(&mut self, layer: usize, ids: &[usize], weights: &[f32], cutoff_gap: f32) -> R<()>;
+    fn route(
+        &mut self,
+        layer: usize,
+        ids: &[usize],
+        weights: &[f32],
+        cutoff_gap: f32,
+        corrected: &[f32],
+    ) -> R<()>;
 }
 #[derive(Copy, Clone)]
 struct Shape {
@@ -164,7 +184,25 @@ fn dot(x: &[f32], y: &[f32]) -> f32 {
     a[0]
 }
 fn rms(x: &[f32], wt: &[f32]) -> Vec<f32> {
-    let inv = (dot(x, x) / (x.len() as f32) + EPS).sqrt().recip();
+    // Weighted 4096-wide normalization uses 1024 contiguous groups of
+    // four before reducing adjacent partials. Keep the two BF16 edges.
+    // This does not describe the wider unweighted HC projection.
+    let inv = if x.len() == 4096 {
+        let mut sums = [0.0f32; 1024];
+        for (sum, v) in sums.iter_mut().zip(x.chunks_exact(4)) {
+            *sum = v.iter().fold(0f32, |a, &z| z.mul_add(z, a));
+        }
+        let mut width = sums.len() / 2;
+        while width > 0 {
+            for j in 0..width {
+                sums[j] = sums[2 * j] + sums[2 * j + 1];
+            }
+            width /= 2;
+        }
+        f64::from(sums[0] / 4096.0 + EPS).sqrt().recip() as f32
+    } else {
+        (dot(x, x) / x.len() as f32 + EPS).sqrt().recip()
+    };
     x.iter().zip(wt).map(|(a, b)| bf(bf(a * inv) * b)).collect()
 }
 fn norm(p: &mut impl Provider, base: &str, key: &str, x: &[f32]) -> R<Vec<f32>> {
@@ -174,7 +212,11 @@ fn norm(p: &mut impl Provider, base: &str, key: &str, x: &[f32]) -> R<Vec<f32>> 
     Ok(y)
 }
 fn normalized_l2(x: &mut [f32], scale: f32) {
-    let inv = (dot(x, x) + 1e-6).sqrt().recip();
+    // This is the KDA Q/K reduction, not weighted RMSNorm. On BF16
+    // inputs the individual squared products are exact in F32. Accumulate
+    // contiguous quads, then adjacent lanes, and round rsqrt once to F32.
+    let sum = delta_dot(x, x) + 1e-6;
+    let inv = f64::from(sum).sqrt().recip() as f32;
     for a in x {
         *a = bf((*a * inv) * scale)
     }
@@ -292,6 +334,25 @@ fn mlp(p: &mut impl Provider, base: &str, id: Option<usize>, x: &[f32], ff: usiz
     }
     proj(p, base, "down_proj", id, &g, x.len())
 }
+// A multi-row dense FFN is three independent matrix dispatches. Preserve
+// the same BF16 clamping and activation boundaries as single-row decode.
+fn dense_rows(p: &mut impl Provider, base: &str, x: &[f32], count: usize, s: Shape) -> R<Vec<f32>> {
+    if !(2..=255).contains(&count) || x.len() != count * s.d {
+        return Err("dense prefill geometry".into());
+    }
+    let mut matrix = |key: &str, v: &[f32], width: usize| {
+        bvec(
+            exact(p.prefill_dense(base, key, v, count)?, count * width, key)?,
+            key,
+        )
+    };
+    let up = matrix("up_proj", x, s.dense_ff)?;
+    let mut prod = matrix("gate_proj", x, s.dense_ff)?;
+    for (g, u) in prod.iter_mut().zip(up) {
+        *g = bf(silu_b(g.min(10.0)) * u.clamp(-10., 10.));
+    }
+    matrix("down_proj", &prod, s.d)
+}
 fn selected(scores: &[f32], corrected: &[f32], ids: &[usize], k: usize) -> R<(Vec<f32>, f32)> {
     let n = scores.len();
     if n != corrected.len() || k == 0 || k >= n || ids.len() != k {
@@ -317,10 +378,8 @@ fn selected(scores: &[f32], corrected: &[f32], ids: &[usize], k: usize) -> R<(Ve
     }
     // D-C consumes the provider's actual top-k, including its choice on an
     // exact tie. Only the historical path requires unique membership.
-    if min < max || (min == max && !cfg!(pulsar_diagnostic)) {
-        return Err(format!(
-            "ambiguous or wrong route membership: {min} <= {max}"
-        ));
+    if min < max {
+        return Err(format!("wrong route membership: {min} < {max}"));
     }
     let den = ids.iter().map(|i| scores[*i]).sum::<f32>();
     if !den.is_finite() || den <= 0. {
@@ -333,11 +392,17 @@ fn selected(scores: &[f32], corrected: &[f32], ids: &[usize], k: usize) -> R<(Ve
 }
 // The isolated diagnostic and the live graph use this identical gate.
 // Corrected scores choose IDs. The weights still use the uncorrected scores.
-struct Route {
+pub(crate) struct Route {
     corrected: Vec<f32>,
     ids: Vec<usize>,
     weights: Vec<f32>,
     gap: f32,
+}
+impl Route {
+    pub(crate) fn record(&self, w: &mut impl Witness, layer: usize) -> R<()> {
+        w.vector(layer, "moe.corrected", &self.corrected)?;
+        w.route(layer, &self.ids, &self.weights, self.gap, &self.corrected)
+    }
 }
 fn route(p: &mut impl Provider, b: &str, x: &[f32], s: Shape) -> R<Route> {
     let lg = proj(p, b, "gate", None, x, s.experts)?;
@@ -345,8 +410,20 @@ fn route(p: &mut impl Provider, b: &str, x: &[f32], s: Shape) -> R<Route> {
     let scores: Vec<_> = lg.into_iter().map(sig).collect();
     let c: Vec<_> = scores.iter().zip(bias).map(|(a, b)| a + b).collect();
     finite(&c, "corrected scores")?;
-    let ids = p.partition(&c, s.select)?;
-    let (weights, gap) = selected(&scores, &c, &ids, s.select)?;
+    select_route(p, &scores, c, s.select)
+}
+
+pub(crate) fn select_route(
+    p: &mut impl Provider,
+    scores: &[f32],
+    c: Vec<f32>,
+    k: usize,
+) -> R<Route> {
+    let ids = p.partition(&c, k)?;
+    let (weights, gap) = selected(scores, &c, &ids, k)?;
+    if gap == 0. && !p.allow_cutoff_ties() {
+        return Err("ambiguous historical route membership".into());
+    }
     Ok(Route {
         corrected: c,
         ids,
@@ -375,16 +452,10 @@ fn moe(
     x: &[f32],
     s: Shape,
 ) -> R<Vec<f32>> {
-    #[cfg(pulsar_diagnostic)]
     w.vector(i, "moe.input", x)?;
-    let Route {
-        corrected: c,
-        ids,
-        weights,
-        gap,
-    } = route(p, b, x, s)?;
-    w.vector(i, "moe.corrected", &c)?;
-    w.route(i, &ids, &weights, gap)?;
+    let route = route(p, b, x, s)?;
+    route.record(w, i)?;
+    let Route { ids, weights, .. } = route;
     let mut sum = vec![0.; s.d];
     for (&id, &coeff) in ids.iter().zip(&weights) {
         let y = mlp(p, &format!("{b}.switch_mlp"), Some(id), x, s.expert_ff)?;
@@ -453,23 +524,25 @@ struct LayerCache {
     state: Vec<f32>,
     latent: Vec<f32>,
     indexer: Vec<f32>,
-    #[cfg(pulsar_diagnostic)]
+    pools: sparse::PoolCache,
     prefill: usize,
-    #[cfg(pulsar_diagnostic)]
     heads: Vec<(Vec<f32>, Vec<f32>)>,
 }
 
 #[derive(Default)]
 pub struct DecodeState {
     layers: Vec<LayerCache>,
-    #[cfg(pulsar_diagnostic)]
     prefill: usize,
     position: usize,
     failed: bool,
 }
 
-#[cfg(pulsar_diagnostic)]
 impl DecodeState {
+    /// Discard every layer and partial pool, including a dirty append.
+    pub fn reset(&mut self) {
+        *self = Self::serving(self.prefill);
+    }
+
     pub fn serving(prefill: usize) -> Self {
         Self {
             prefill: if prefill > 1 { prefill } else { 0 },
@@ -478,7 +551,6 @@ impl DecodeState {
     }
 }
 
-#[cfg(pulsar_diagnostic)]
 pub const KDA_INPUTS: [&str; 6] = [
     "q_proj",
     "k_proj",
@@ -488,7 +560,7 @@ pub const KDA_INPUTS: [&str; 6] = [
     "b_proj",
 ];
 
-fn kda(
+fn kda_before_output(
     fused: Option<(&[f32], &[f32], &[f32])>,
     p: &mut impl Provider,
     w: &mut impl Witness,
@@ -600,7 +672,7 @@ fn kda(
     w.vector(i, "kda.qkv_beta", &qkvb)?;
     w.vector(i, "kda.decay", &used_decay)?;
     w.vector(i, "state.offset", &[cache.offset as f32])?;
-    proj(p, b, "o_proj", None, &out, s.d)
+    Ok(out)
 }
 fn attend(qh: &[f32], keys: &[f32], values: &[f32], scale_dim: usize) -> R<Vec<f32>> {
     if qh.is_empty()
@@ -634,6 +706,14 @@ fn attend(qh: &[f32], keys: &[f32], values: &[f32], scale_dim: usize) -> R<Vec<f
     Ok(value)
 }
 
+fn gather_rows(rows: &[f32], width: usize, positions: &[usize]) -> Vec<f32> {
+    let mut selected = Vec::with_capacity(positions.len() * width);
+    for &i in positions {
+        selected.extend_from_slice(&rows[i * width..(i + 1) * width]);
+    }
+    selected
+}
+
 fn mla(
     p: &mut impl Provider,
     w: &mut impl Witness,
@@ -642,6 +722,7 @@ fn mla(
     x: &[f32],
     cache: &mut LayerCache,
     s: Shape,
+    batch_end: usize,
 ) -> R<Vec<f32>> {
     let qa = proj(p, b, "q_a_proj", None, x, s.qrank)?;
     let qr = norm(p, b, "q_a_layernorm.weight", &qa)?;
@@ -652,12 +733,17 @@ fn mla(
     cache.latent.extend_from_slice(&kv);
     w.vector(i, "mla.latent", &cache.latent)?;
     let ix = format!("{b}.indexer");
-    let _iq = proj(p, &ix, "wq_b", None, &qr, s.index_h * s.index_d)?;
+    let iq = proj(p, &ix, "wq_b", None, &qr, s.index_h * s.index_d)?;
     let kw = proj(p, &ix, "wk", None, x, s.index_d)?;
     let nw = param(p, &ix, "k_norm.weight", s.index_d)?;
     let nb = param(p, &ix, "k_norm.bias", s.index_d)?;
     let mut indexer = layer_norm(&kw, &nw, &nb);
     let cg = param(p, &ix, "index_kpool_compress_gate", s.index_d * s.d)?;
+    let cg = if batch_end > sparse::TOPK {
+        bvec(cg, "index_kpool_compress_gate")?
+    } else {
+        cg
+    };
     indexer.extend(cg.chunks_exact(s.d).map(|row| bf(dot(row, x))));
     indexer.push(1.);
     finite(&indexer, "indexer cache")?;
@@ -670,11 +756,26 @@ fn mla(
     }
     w.vector(i, "mla.indexer", &cache.indexer)?;
     w.vector(i, "state.offset", &[cache.offset as f32])?;
+    let mut positions = if batch_end > sparse::TOPK {
+        let selected = cache.pools.select(p, &ix, x, &iq, &cache.indexer, s)?;
+        let witness: Vec<_> = selected.iter().map(|&position| position as f32).collect();
+        w.vector(i, "mla.selected", &witness)?;
+        Some(selected)
+    } else {
+        None
+    };
     // For the batched part of the serving prompt, the reference projects
     // both K and V before attention. Advance causally one row at a time.
     // Each head retains only the visible prefix. Keep the latent for decode.
-    #[cfg(pulsar_diagnostic)]
     if cache.offset <= cache.prefill {
+        // The reference scatters its selected indices into a mask, so the
+        // attention reduction follows chronological key order in prefill.
+        let mut mask = positions
+            .as_deref_mut()
+            .filter(|ids| ids.len() < cache.offset);
+        if let Some(ids) = mask.as_deref_mut() {
+            ids.sort_unstable();
+        }
         if cache.offset == 1 {
             cache.heads.resize_with(s.sparse_h, Default::default);
         }
@@ -687,18 +788,29 @@ fn mla(
             if keys.len() != cache.offset * s.sparse_d || values.len() != keys.len() {
                 return Err("expanded prefix geometry".into());
             }
-            out.extend(attend(q, keys, values, s.sparse_d)?);
+            let value = if let Some(ids) = mask.as_deref() {
+                let keys = gather_rows(keys, s.sparse_d, ids);
+                let values = gather_rows(values, s.sparse_d, ids);
+                attend(q, &keys, &values, s.sparse_d)?
+            } else {
+                attend(q, keys, values, s.sparse_d)?
+            };
+            out.extend(value);
         }
         if cache.offset == cache.prefill {
             cache.heads.clear();
         }
         return proj(p, b, "o_proj", None, &out, s.d);
     }
-    // Short-context index bypass. Query length one uses the latent as K and V.
+    // Decode uses the same latent for K and V and gathers in indexer order.
+    let selected_latent = positions
+        .as_deref()
+        .map(|ids| gather_rows(&cache.latent, s.latent, ids));
+    let latent = selected_latent.as_deref().unwrap_or(&cache.latent);
     let mut out = Vec::with_capacity(s.sparse_h * s.sparse_d);
     for (h, q) in allq.chunks_exact(s.sparse_d).enumerate() {
         let qh = proj(p, b, "embed_q", Some(h), q, s.latent)?;
-        let value = attend(&qh, &cache.latent, &cache.latent, s.sparse_d)?;
+        let value = attend(&qh, latent, latent, s.sparse_d)?;
         let v = if cache.offset == 1 { &kv } else { &value };
         out.extend(proj(p, b, "unembed_out", Some(h), v, s.sparse_d)?);
     }
@@ -739,7 +851,20 @@ fn advance(
         .ok_or_else(|| "missing decode row".into())
 }
 
-#[cfg(pulsar_diagnostic)]
+/// Append only to the declared multirow part of prefill. Once decoding has
+/// begun, the expanded K/Vs are gone and appending a batch is invalid.
+pub fn append(
+    p: &mut impl Provider,
+    sinks: &mut [impl Witness],
+    tokens: &[usize],
+    state: &mut DecodeState,
+) -> R<Vec<(Vec<f32>, usize)>> {
+    if tokens.len() < 2 || state.position + tokens.len() > state.prefill {
+        return Err("outside serving prefill".into());
+    }
+    advance_rows(p, sinks, tokens, FLASH, state)
+}
+
 pub fn prefill(
     p: &mut impl Provider,
     sinks: &mut [impl Witness],
@@ -766,18 +891,15 @@ fn advance_rows(
     state: &mut DecodeState,
 ) -> R<Vec<(Vec<f32>, usize)>> {
     let count = tokens.len();
-    if state.failed
-        || count == 0
-        || count != sinks.len()
-        || count > 255
-        || state.position > 2048 - count
-    {
-        return Err("invalid decode state or outside short-context bypass".into());
+    if state.failed {
+        return Err("reset required after interrupted append".into());
+    }
+    if count == 0 || count != sinks.len() || count > 255 || state.position > 2800 - count {
+        return Err("invalid decode state or context length".into());
     }
     state.failed = true;
     if state.position == 0 {
         state.layers.resize_with(s.layers, LayerCache::default);
-        #[cfg(pulsar_diagnostic)]
         for c in &mut state.layers {
             c.prefill = state.prefill;
         }
@@ -814,8 +936,7 @@ fn advance_rows(
             mixes.push(a);
         }
         let width = 3 * s.kda_d * s.kda_h + 2 * s.kda_d + s.kda_h;
-        #[cfg(pulsar_diagnostic)]
-        let fused = if count > 1 && i % 4 != 3 {
+        let projected = if count > 1 && i % 4 != 3 {
             let z = exact(p.prefill_inputs(&att, &inputs)?, count * width, "fused KDA")?;
             let z = bvec(z, "fused KDA")?;
             // Preserve both independent second projection shapes before
@@ -827,40 +948,73 @@ fn advance_rows(
                 for row in z.chunks_exact(width) {
                     a.extend_from_slice(&row[start..start + s.kda_d]);
                 }
-                let out = p.prefill_gate(&att, key, &a, count)?;
+                let out = p.prefill_linear(&att, key, &a, count)?;
                 bvec(exact(out, count * n, key)?, key)
             };
             let f = project("forget_gate.f_b_proj", 0)?;
             let gate = project("g_b_proj", 1)?;
-            Some((z, f, gate))
+            // The recurrent updates remain strictly chronological. Only
+            // after all rows exist, apply the same full output matrix as
+            // packed prefill. Never include a teacher continuation here.
+            let mut rows = Vec::with_capacity(count * n);
+            for j in 0..count {
+                let row = (
+                    &z[j * width..(j + 1) * width],
+                    &f[j * n..(j + 1) * n],
+                    &gate[j * n..(j + 1) * n],
+                );
+                rows.extend(kda_before_output(
+                    Some(row),
+                    p,
+                    &mut sinks[j],
+                    i,
+                    &att,
+                    &inputs[j],
+                    &mut state.layers[i],
+                    s,
+                )?);
+            }
+            finite(&rows, "KDA output operand")?;
+            let y = p.prefill_linear(&att, "o_proj", &rows, count)?;
+            Some(bvec(exact(y, count * s.d, "KDA output")?, "KDA output")?)
         } else {
             None
         };
-        #[cfg(not(pulsar_diagnostic))]
-        let fused: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
+        let batch_dense = count > 1 && i < s.dense_layers;
+        let mut dense_inputs = Vec::new();
+        let mut dense_mixes = Vec::new();
         for j in 0..count {
             let w = &mut sinks[j];
             let a = &mixes[j];
             let y = &inputs[j];
             let x = &mut streams[j];
             let branch = if i % 4 == 3 {
-                mla(p, w, i, &att, y, &mut state.layers[i], s)?
+                mla(
+                    p,
+                    w,
+                    i,
+                    &att,
+                    y,
+                    &mut state.layers[i],
+                    s,
+                    state.position + count,
+                )?
+            } else if let Some(rows) = &projected {
+                rows[j * s.d..(j + 1) * s.d].to_vec()
             } else {
-                let row = fused.as_ref().map(|(v, a, gate)| {
-                    let n = s.kda_d * s.kda_h;
-                    (
-                        &v[j * width..(j + 1) * width],
-                        &a[j * n..(j + 1) * n],
-                        &gate[j * n..(j + 1) * n],
-                    )
-                });
-                kda(row, p, w, i, &att, y, &mut state.layers[i], s)?
+                let out = kda_before_output(None, p, w, i, &att, y, &mut state.layers[i], s)?;
+                proj(p, &att, "o_proj", None, &out, s.d)?
             };
             w.vector(i, "attention.output", &branch)?;
             *x = expand(x, &branch, a)?;
             let m = hyper(p, &format!("{root}.ffn_hc"), x, s.d)?;
             witness_mix(w, i, "mhc.ffn", &m)?;
             let y = norm(p, &root, "post_attention_layernorm.weight", &m.collapsed)?;
+            if batch_dense {
+                dense_inputs.extend(y);
+                dense_mixes.push(m);
+                continue;
+            }
             let branch = if i < s.dense_layers {
                 mlp(p, &ffn, None, &y, s.dense_ff)?
             } else {
@@ -870,7 +1024,14 @@ fn advance_rows(
             *x = expand(x, &branch, &m)?;
             w.vector(i, "layer.streams", x)?;
         }
-        #[cfg(pulsar_diagnostic)]
+        if batch_dense {
+            let branches = dense_rows(p, &ffn, &dense_inputs, count, s)?;
+            for (j, branch) in branches.chunks_exact(s.d).enumerate() {
+                sinks[j].vector(i, "ffn.output", branch)?;
+                streams[j] = expand(&streams[j], branch, &dense_mixes[j])?;
+                sinks[j].vector(i, "layer.streams", &streams[j])?;
+            }
+        }
         if count > 1 {
             println!("prefill layer {i} complete");
         }
@@ -916,23 +1077,48 @@ mod tests {
         assert!(selected(&raw, &corrected, &[1, 2], 2).is_err());
     }
     #[test]
-    fn tied_cutoff_keeps_the_provider_choice_only_in_diagnostics() {
+    fn tied_cutoff_keeps_the_provider_choice() {
         let raw = [0.1, 0.8, 0.4, 0.2];
         let corrected = [0.9, 0.8, 0.8, 0.1];
         for id in [1, 2] {
             let result = selected(&raw, &corrected, &[id, 0], 2);
-            if cfg!(pulsar_diagnostic) {
+            {
                 let (w, gap) = result.unwrap();
                 assert_eq!(gap, 0.);
                 assert_eq!(w[0], raw[id] / (raw[id] + raw[0]) * 2.5);
-            } else {
-                assert!(result.is_err());
             }
         }
         assert!(selected(&raw, &corrected, &[1, 2], 2).is_err());
         assert!(selected(&raw, &corrected, &[0, 3], 2).is_err());
         assert!(selected(&raw, &corrected, &[0, 0], 2).is_err());
     }
+    #[test]
+    fn weighted_4096_norm_reduces_contiguous_fours() {
+        let x: Vec<_> = (0u32..4096)
+            .map(|j| {
+                let word = (j.wrapping_mul(2654435761) ^ (1368 * 251141)) % 1600 + 14800;
+                f32::from_bits(word << 16)
+            })
+            .collect();
+        let previous = (dot(&x, &x) / 4096.0 + EPS).sqrt().recip();
+        assert_eq!(bf(x[42] * previous).to_bits(), 0x3db60000);
+        assert_eq!(rms(&x, &[1.0; 4096])[42].to_bits(), 0x3db50000);
+    }
+
+    #[test]
+    fn kda_l2_uses_adjacent_quads_and_one_inverse_rounding() {
+        let mut x: Vec<f32> = (0i32..128)
+            .map(|j| ((j * 107 + 172) % 251 - 125) as f32 * 2f32.powi((-j).rem_euclid(12) - 8))
+            .collect();
+        assert_eq!(x[69], -3.125);
+        let separated = (delta_dot(&x, &x) + 1e-6).sqrt().recip();
+        let strided = f64::from(dot(&x, &x) + 1e-6).sqrt().recip() as f32;
+        assert_eq!(bf(x[69] * separated), -184.0 / 131072.0);
+        assert_eq!(bf(x[69] * strided), -184.0 / 131072.0);
+        normalized_l2(&mut x, 1.0);
+        assert_eq!(x[69], -183.0 / 131072.0);
+    }
+
     #[test]
     fn delta_dot_uses_contiguous_quads_then_adjacent_pairs() {
         let ones = [1.; 128];
@@ -1137,7 +1323,6 @@ mod tests {
                 .map(|j| bf(x[j % x.len()] * (1. + (axis.unwrap_or(0) + j % 3) as f32 / 8.)))
                 .collect())
         }
-        #[cfg(pulsar_diagnostic)]
         fn prefill_inputs(&mut self, b: &str, rows: &[Vec<f32>]) -> R<Vec<f32>> {
             let mut out = Vec::new();
             for x in rows {
@@ -1150,19 +1335,36 @@ mod tests {
             }
             Ok(out)
         }
-        #[cfg(pulsar_diagnostic)]
-        fn prefill_gate(&mut self, b: &str, key: &str, fa: &[f32], count: usize) -> R<Vec<f32>> {
-            assert_eq!(fa.len(), count * SMALL.kda_d);
-            assert!(matches!(key, "g_b_proj" | "forget_gate.f_b_proj"));
-            self.loads
-                .push((format!("{b}.{key}.batch_gate"), Some(count)));
+        fn prefill_linear(&mut self, b: &str, key: &str, fa: &[f32], count: usize) -> R<Vec<f32>> {
+            let (cols, stage) = match key {
+                "g_b_proj" | "forget_gate.f_b_proj" => (SMALL.kda_d, "batch_gate"),
+                "o_proj" => (SMALL.kda_h * SMALL.kda_d, "batch_output"),
+                _ => panic!("unexpected matrix"),
+            };
+            assert_eq!(fa.len(), count * cols);
+            self.loads.push((format!("{b}.{key}.{stage}"), Some(count)));
             let mut out = Vec::new();
-            for v in fa.chunks_exact(SMALL.kda_d) {
+            for v in fa.chunks_exact(cols) {
                 out.extend(self.linear(&format!("{b}.{key}"), None, v)?);
             }
             Ok(out)
         }
-        #[cfg(pulsar_diagnostic)]
+        fn prefill_dense(&mut self, b: &str, key: &str, x: &[f32], count: usize) -> R<Vec<f32>> {
+            assert!(b.ends_with(".mlp"));
+            let d = match key {
+                "gate_proj" | "up_proj" => SMALL.d,
+                "down_proj" => SMALL.dense_ff,
+                _ => panic!(),
+            };
+            assert_eq!(x.len(), count * d);
+            self.loads
+                .push((format!("{b}.{key}.batch_dense"), Some(count)));
+            let mut out = Vec::new();
+            for row in x.chunks_exact(d) {
+                out.extend(self.linear(&format!("{b}.{key}"), None, row)?);
+            }
+            Ok(out)
+        }
         fn prefill_key(&mut self, b: &str, h: usize, kv: &[f32]) -> R<Vec<f32>> {
             assert_eq!(kv.len(), SMALL.latent);
             self.loads.push((format!("{b}.expanded_k"), Some(h)));
@@ -1192,12 +1394,62 @@ mod tests {
             }
             Ok(())
         }
-        fn route(&mut self, i: usize, ids: &[usize], w: &[f32], gap: f32) -> R<()> {
+        fn route(&mut self, i: usize, ids: &[usize], w: &[f32], gap: f32, _: &[f32]) -> R<()> {
             assert!((w.iter().sum::<f32>() - 2.5).abs() < 1e-5 && gap > 0.);
             self.routes.push((i, ids.to_vec()));
             Ok(())
         }
     }
+    #[test]
+    fn warm_append_cancel_poisons_until_reset() {
+        let mut p = Tiny::default();
+        let mut state = DecodeState::serving(4);
+        let pair = || [Audit::default(), Audit::default()];
+        let mut clean = pair();
+        let first = advance_rows(&mut p, &mut clean, &[1, 4], SMALL, &mut state).unwrap();
+        let mut interrupted = pair();
+        interrupted[0].stop = true;
+        assert_eq!(
+            advance_rows(&mut p, &mut interrupted, &[3, 5], SMALL, &mut state).unwrap_err(),
+            "cancelled"
+        );
+        assert_eq!(state.layers[0].offset, 4);
+        assert_eq!(state.layers[2].offset, 2);
+        assert!(advance(&mut p, &mut Audit::default(), 3, SMALL, &mut state).is_err());
+        assert!(advance_rows(&mut p, &mut pair(), &[3, 5], SMALL, &mut state).is_err());
+        state.reset();
+        assert!(state.layers.is_empty());
+        let mut repeated = pair();
+        assert_eq!(
+            first,
+            advance_rows(&mut p, &mut repeated, &[1, 4], SMALL, &mut state).unwrap()
+        );
+        for (x, y) in clean.iter().zip(repeated.iter()) {
+            assert_eq!(x.obs, y.obs);
+            assert_eq!(x.routes, y.routes);
+        }
+        let actual = advance_rows(&mut p, &mut pair(), &[3, 5], SMALL, &mut state).unwrap();
+        let mut whole = DecodeState::serving(4);
+        let expected = advance_rows(
+            &mut p,
+            &mut [
+                Audit::default(),
+                Audit::default(),
+                Audit::default(),
+                Audit::default(),
+            ],
+            &[1, 4, 3, 5],
+            SMALL,
+            &mut whole,
+        )
+        .unwrap();
+        assert_eq!(actual, expected[2..]);
+        assert!(state
+            .layers
+            .iter()
+            .all(|l| l.offset == 4 && l.heads.is_empty()));
+    }
+
     #[test]
     fn attention_keeps_the_original_scale_and_layout() {
         assert_eq!(
@@ -1210,7 +1462,6 @@ mod tests {
         );
         assert!(attend(&[1.], &[0.], &[], 4).is_err());
     }
-    #[cfg(pulsar_diagnostic)]
     #[test]
     fn prompt_batch_keeps_chronological_states_and_decode() {
         let tokens = [1, 4, 3];
@@ -1229,6 +1480,20 @@ mod tests {
             calls,
             vec![Some(tokens.len()); 2 * (0..SMALL.layers).filter(|i| i % 4 != 3).count()]
         );
+        let outputs: Vec<_> = p
+            .loads
+            .iter()
+            .filter(|(k, _)| k.ends_with(".batch_output"))
+            .map(|(_, n)| *n)
+            .collect();
+        assert_eq!(outputs, vec![Some(tokens.len()); calls.len() / 2]);
+        let dense: Vec<_> = p
+            .loads
+            .iter()
+            .filter(|(k, _)| k.ends_with(".batch_dense"))
+            .map(|(_, n)| *n)
+            .collect();
+        assert_eq!(dense, vec![Some(tokens.len()); 3 * SMALL.dense_layers]);
         p.loads.clear();
         for (j, &token) in tokens.iter().enumerate() {
             let mut one = Audit::default();
@@ -1246,7 +1511,9 @@ mod tests {
             advance(&mut p, &mut y, 5, SMALL, &mut serial).unwrap()
         );
         assert_eq!(x.obs, y.obs);
-        assert!(!p.loads.iter().any(|(k, _)| k.ends_with(".batch_gate")));
+        assert!(!p.loads.iter().any(|(k, _)| k.ends_with(".batch_gate")
+            || k.ends_with(".batch_output")
+            || k.ends_with(".batch_dense")));
         let mut fresh = DecodeState::serving(3);
         p.bad = true;
         let mut sinks = [Audit::default(), Audit::default(), Audit::default()];
@@ -1255,7 +1522,6 @@ mod tests {
             .contains("fused KDA"));
         assert!(fresh.failed);
     }
-    #[cfg(pulsar_diagnostic)]
     #[test]
     fn batched_prefill_expands_only_the_prompt_then_uses_latent_history() {
         for n in [0, 1, 3] {
